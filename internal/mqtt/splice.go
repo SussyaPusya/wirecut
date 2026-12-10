@@ -1,8 +1,9 @@
-// Package mqtt splices one MQTT 3.1.1 client to an external broker.
+// Package mqtt splices one MQTT 3.1.1 or MQTT 5 client to an external broker.
 // The client connects to wirecut. Wirecut opens a second TCP connection and
 // writes packets it does not change as the original bytes.
 // There is no embedded broker. QoS 2 is forwarded only.
 // PINGREQ and QoS acknowledgements do not wait behind a delayed PUBLISH.
+// close sends DISCONNECT, with a reason code on MQTT 5, to the broker first.
 package mqtt
 
 import (
@@ -37,9 +38,10 @@ type Result struct {
 	Started     bool
 }
 
-// Server is the MQTT 3.1.1 inline splice.
-// TLS terminates the listener when set. UpstreamTLS dials the broker with TLS.
-// Nil on either side is plaintext. This slice's tests stay on plaintext.
+// Server is the MQTT 3.1.1 and MQTT 5 inline splice.
+// TLS terminates the listener when set. UpstreamTLS dials the broker with TLS,
+// including a device certificate when the operator passed one.
+// Nil on either side is plaintext.
 type Server struct {
 	Listen          string
 	Upstream        string
@@ -267,8 +269,9 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		s.log.Info("expected_connect", "stream", id, "type", pkt.Type)
 		return
 	}
-	if pkt.Connect.ProtocolName != packet.ProtocolName311 || pkt.Connect.ProtocolLevel != packet.ProtocolLevel311 {
-		s.log.Info("unsupported_version", "stream", id, "protocol", pkt.Connect.ProtocolName, "level", pkt.Connect.ProtocolLevel)
+	level := pkt.Connect.ProtocolLevel
+	if pkt.Connect.ProtocolName != packet.ProtocolName311 || (level != packet.ProtocolLevel311 && level != packet.ProtocolLevel5) {
+		s.log.Info("unsupported_version", "stream", id, "protocol", pkt.Connect.ProtocolName, "level", level)
 		return
 	}
 
@@ -299,6 +302,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		clock:  s.clock(),
 		engine: s.Engine,
 		max:    max,
+		level:  level,
 	}
 	sess.run()
 }

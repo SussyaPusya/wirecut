@@ -26,12 +26,17 @@
 // MQTT (-protocol=mqtt) is an inline splice. The client connects to wirecut,
 // and wirecut opens a second TCP connection to -upstream. There is no embedded
 // broker. -upstream is required; without it the process exits 2.
-// The codec is MQTT 3.1.1. A packet a rule does not change is written as the
-// original bytes. Only PUBLISH is indexed. Delay, drop, and rewrite apply to
-// QoS 0 and 1. Dropping QoS 1 sends a PUBACK to the sender. QoS 2 is forwarded
-// unchanged, and a mutation that would have matched increments skipped_qos2.
+// The codec is MQTT 3.1.1 and MQTT 5. A packet a rule does not change is written
+// as the original bytes, so its properties are not re-encoded. A payload rewrite
+// copies the original property block unchanged. Only PUBLISH is indexed.
+// Delay, drop, and rewrite apply to QoS 0 and 1. Dropping QoS 1 sends a PUBACK
+// to the sender. QoS 2 is forwarded unchanged, and a mutation that would have
+// matched increments skipped_qos2. An explicit qos: 2 on a rule is a load error.
+// close sends DISCONNECT to the broker first and then the client, so a Will is
+// not provoked. On MQTT 5 that DISCONNECT carries a reason code (default 0x00).
 // PINGREQ and QoS acknowledgements do not wait behind a delayed PUBLISH.
-// MQTT 5 and MQTT over WebSocket are a later slice.
+// Shared subscriptions and retained messages are forwarded as the original bytes.
+// MQTT over WebSocket is a later slice.
 //
 // gRPC without -tls speaks HTTP/2 cleartext (h2c). With -tls the ALPN is h2.
 // WebSocket stays HTTP/1.1 and does not offer h2. HTTP/3 is not used.

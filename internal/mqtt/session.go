@@ -31,6 +31,7 @@ type session struct {
 	clock  clock.Clock
 	engine *rules.Engine
 	max    int
+	level  byte
 	pubN   [3]uint64
 	once   sync.Once
 }
@@ -108,10 +109,14 @@ func (s *session) stop() {
 	})
 }
 
-// disconnectBoth sends MQTT 3.1.1 DISCONNECT to the broker first, then the client,
+// disconnectBoth sends DISCONNECT to the broker first, then the client,
 // so a Will stored in the forwarded CONNECT does not fire for an ordinary close.
-func (s *session) disconnectBoth() {
+// MQTT 5 carries reason. MQTT 3.1.1 has no reason code; reason is ignored there.
+func (s *session) disconnectBoth(reason byte) {
 	disc := packet.EncodeDisconnect()
+	if s.level == packet.ProtocolLevel5 {
+		disc = packet.EncodeDisconnect5(reason)
+	}
 	_ = s.up.Write(disc)
 	_ = s.client.Write(disc)
 }
@@ -120,12 +125,12 @@ func (s *session) read(dir proxy.Direction) {
 	defer s.lanes.markReader(dir)
 	src := s.src(dir)
 	for {
-		pkt, err := packet.Read(src, s.max)
+		pkt, err := packet.ReadAtLevel(src, s.max, s.level)
 		if err != nil {
 			if errors.Is(err, packet.ErrOversize) {
 				s.srv.oversize.Add(1)
 				s.srv.log.Info("oversize", "stream", s.id, "dir", dir.String())
-				s.disconnectBoth()
+				s.disconnectBoth(packet.ReasonPacketTooLarge)
 			} else if !quietRead(err, s.ctx) {
 				s.srv.log.Info("malformed_packet", "stream", s.id, "dir", dir.String(), "err", err.Error())
 			}
@@ -201,6 +206,7 @@ func (s *session) enqueue(dir proxy.Direction, pkt packet.Packet) error {
 		retain:   pub.Retain,
 		dup:      pub.Dup,
 		packetID: pub.PacketID,
+		props:    append([]byte(nil), pub.Props...),
 		dec:      dec,
 		reserved: n,
 	}
@@ -326,7 +332,7 @@ func (s *session) exec(dir proxy.Direction, it item) error {
 		if err := s.writeInjectNow(dec.Inject); err != nil {
 			return err
 		}
-		s.disconnectBoth()
+		s.disconnectBoth(byte(dec.CloseCode))
 		s.stop()
 		return errStop
 	case dec.Matched && dec.Kind == rules.KindDuplicate:
@@ -356,6 +362,7 @@ func (s *session) exec(dir proxy.Direction, it item) error {
 				Topic:    it.topic,
 				PacketID: it.packetID,
 				Payload:  dec.Payload,
+				Props:    it.props,
 			})
 			if err != nil {
 				s.srv.log.Info("rewrite_error", "rule", dec.Rule, "err", err.Error())
@@ -399,7 +406,7 @@ func (s *session) deliverInject(dir proxy.Direction, inj *rules.Injection) error
 	if inj == nil {
 		return nil
 	}
-	raw, err := packet.EncodePublish(packet.Publish{Topic: inj.Topic, Payload: inj.Payload})
+	raw, err := s.encodeQoS0(inj.Topic, inj.Payload)
 	if err != nil {
 		s.srv.log.Info("inject_error", "rule", inj.Rule, "err", err.Error())
 		return nil
@@ -444,7 +451,7 @@ func (s *session) writeInjectNow(inj *rules.Injection) error {
 	if inj == nil {
 		return nil
 	}
-	raw, err := packet.EncodePublish(packet.Publish{Topic: inj.Topic, Payload: inj.Payload})
+	raw, err := s.encodeQoS0(inj.Topic, inj.Payload)
 	if err != nil {
 		s.srv.log.Info("inject_error", "rule", inj.Rule, "err", err.Error())
 		return nil
@@ -457,4 +464,14 @@ func (s *session) writeInjectNow(inj *rules.Injection) error {
 	}
 	s.srv.observe(msg, inj.Rule, "inject", inj.Topic, 0)
 	return s.dst(inj.Dir).Write(raw)
+}
+
+// encodeQoS0 builds an injected PUBLISH. MQTT 5 needs an empty property block
+// so the peer does not treat the payload as properties.
+func (s *session) encodeQoS0(topic string, payload []byte) ([]byte, error) {
+	p := packet.Publish{Topic: topic, Payload: payload}
+	if s.level == packet.ProtocolLevel5 {
+		p.Props = []byte{0x00}
+	}
+	return packet.EncodePublish(p)
 }

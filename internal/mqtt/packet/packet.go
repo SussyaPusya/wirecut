@@ -1,6 +1,8 @@
-// Package packet is the MQTT 3.1.1 codec used by the inline splice.
+// Package packet is the MQTT 3.1.1 and MQTT 5 codec used by the inline splice.
 // A packet the rule does not change is kept as the original bytes in Raw.
-// This package does not speak MQTT 5 and does not depend on a broker library.
+// A rewritten PUBLISH copies the original MQTT 5 property block as those bytes,
+// without parsing or re-encoding the properties inside it.
+// This package does not depend on a broker library.
 package packet
 
 import (
@@ -11,7 +13,7 @@ import (
 	"unicode/utf8"
 )
 
-// Control packet types from OASIS MQTT 3.1.1.
+// Control packet types from OASIS MQTT 3.1.1 and MQTT 5.
 const (
 	TypeConnect     byte = 1
 	TypeConnack     byte = 2
@@ -27,12 +29,21 @@ const (
 	TypePingreq     byte = 12
 	TypePingresp    byte = 13
 	TypeDisconnect  byte = 14
+	TypeAuth        byte = 15
 )
 
-// MQTT 3.1.1 protocol name and level. Level 3 is MQTT 3.1; level 5 is MQTT 5.
+// Protocol name and levels. Level 3 is MQTT 3.1 and is not accepted by the splice.
+// Level 4 is MQTT 3.1.1. Level 5 is MQTT 5.
 const (
 	ProtocolName311  = "MQTT"
 	ProtocolLevel311 = 4
+	ProtocolLevel5   = 5
+)
+
+// MQTT 5 reason codes used by the splice. Other codes come from the rule.
+const (
+	ReasonNormal         byte = 0x00
+	ReasonPacketTooLarge byte = 0x95
 )
 
 var (
@@ -53,6 +64,8 @@ type Packet struct {
 }
 
 // Publish is a parsed PUBLISH. Payload aliases the packet's Raw.
+// Props is the MQTT 5 property block, including its length prefix, exactly as
+// it appeared on the wire. It is nil for MQTT 3.1.1.
 type Publish struct {
 	Dup      bool
 	QoS      byte
@@ -60,6 +73,7 @@ type Publish struct {
 	Topic    string
 	PacketID uint16
 	Payload  []byte
+	Props    []byte
 }
 
 // Connect is the protocol identity carried in a CONNECT variable header.
@@ -68,10 +82,20 @@ type Connect struct {
 	ProtocolLevel byte
 }
 
-// Read reads one packet. max is the largest total size, including the fixed header.
-// A declared size above max returns ErrOversize and does not read the body.
-// A clean peer close before the first byte returns io.EOF.
+// Read reads one MQTT 3.1.1 packet. max is the largest total size, including
+// the fixed header. A declared size above max returns ErrOversize and does not
+// read the body. A clean peer close before the first byte returns io.EOF.
 func Read(r io.Reader, max int) (Packet, error) {
+	return ReadAtLevel(r, max, ProtocolLevel311)
+}
+
+// ReadAtLevel reads one packet at the given protocol level.
+// Level 4 is MQTT 3.1.1. Level 5 is MQTT 5. The property block of a MQTT 5
+// PUBLISH is sliced out of the original bytes and is not re-encoded.
+func ReadAtLevel(r io.Reader, max int, level byte) (Packet, error) {
+	if level != ProtocolLevel311 && level != ProtocolLevel5 {
+		return Packet{}, ErrMalformed
+	}
 	if max <= 0 {
 		return Packet{}, ErrOversize
 	}
@@ -114,7 +138,7 @@ func Read(r io.Reader, max int) (Packet, error) {
 	pkt := Packet{Type: typ, Flags: flags, Raw: raw}
 	switch typ {
 	case TypePublish:
-		pub, err := parsePublish(flags, raw[header:])
+		pub, err := parsePublish(flags, raw[header:], level)
 		if err != nil {
 			return Packet{}, err
 		}
@@ -126,7 +150,7 @@ func Read(r io.Reader, max int) (Packet, error) {
 		}
 		pkt.Connect = &conn
 	default:
-		if err := checkBody(typ, raw[header:]); err != nil {
+		if err := checkBody(typ, raw[header:], level); err != nil {
 			return Packet{}, err
 		}
 	}
@@ -146,7 +170,7 @@ func checkFlags(typ, flags byte) error {
 		}
 		return nil
 	case TypeConnect, TypeConnack, TypePuback, TypePubrec, TypePubcomp,
-		TypeSuback, TypeUnsuback, TypePingreq, TypePingresp, TypeDisconnect:
+		TypeSuback, TypeUnsuback, TypePingreq, TypePingresp, TypeDisconnect, TypeAuth:
 		if flags != 0 {
 			return ErrMalformed
 		}
@@ -156,13 +180,12 @@ func checkFlags(typ, flags byte) error {
 	}
 }
 
-func checkBody(typ byte, body []byte) error {
+func checkBody(typ byte, body []byte, level byte) error {
+	if level == ProtocolLevel5 {
+		return checkBody5(typ, body)
+	}
 	switch typ {
-	case TypeConnack, TypePuback, TypePubrec, TypePubcomp, TypeUnsuback:
-		if len(body) != 2 {
-			return ErrMalformed
-		}
-	case TypePubrel:
+	case TypeConnack, TypePuback, TypePubrec, TypePubcomp, TypeUnsuback, TypePubrel:
 		if len(body) != 2 {
 			return ErrMalformed
 		}
@@ -188,6 +211,54 @@ func checkBody(typ byte, body []byte) error {
 	return nil
 }
 
+func checkBody5(typ byte, body []byte) error {
+	switch typ {
+	case TypePingreq, TypePingresp:
+		if len(body) != 0 {
+			return ErrMalformed
+		}
+		return nil
+	case TypeConnack:
+		if len(body) < 3 {
+			return ErrMalformed
+		}
+		return propsExact(body[2:])
+	case TypePuback, TypePubrec, TypePubrel, TypePubcomp:
+		if len(body) < 2 {
+			return ErrMalformed
+		}
+		if len(body) < 4 {
+			return nil
+		}
+		return propsExact(body[3:])
+	case TypeDisconnect, TypeAuth:
+		if len(body) < 2 {
+			return nil
+		}
+		return propsExact(body[1:])
+	case TypeSubscribe, TypeUnsubscribe:
+		if len(body) < 3 {
+			return ErrMalformed
+		}
+		_, rest, err := takeProps(body[2:])
+		if err != nil {
+			return err
+		}
+		if len(rest) == 0 {
+			return ErrMalformed
+		}
+		return nil
+	case TypeSuback, TypeUnsuback:
+		if len(body) < 3 {
+			return ErrMalformed
+		}
+		_, _, err := takeProps(body[2:])
+		return err
+	default:
+		return ErrMalformed
+	}
+}
+
 func parseConnect(body []byte) (Connect, error) {
 	name, n, err := mqttString(body)
 	if err != nil {
@@ -199,7 +270,7 @@ func parseConnect(body []byte) (Connect, error) {
 	return Connect{ProtocolName: name, ProtocolLevel: body[n]}, nil
 }
 
-func parsePublish(flags byte, body []byte) (Publish, error) {
+func parsePublish(flags byte, body []byte, level byte) (Publish, error) {
 	qos := (flags >> 1) & 0x03
 	dup := flags&0x08 != 0
 	retain := flags&0x01 != 0
@@ -210,7 +281,9 @@ func parsePublish(flags byte, body []byte) (Publish, error) {
 	if err != nil {
 		return Publish{}, err
 	}
-	if topic == "" || strings.ContainsAny(topic, "+#") {
+	// MQTT 5 allows an empty topic when a topic alias property carries the name.
+	// The alias stays inside Props and is not interpreted here.
+	if (topic == "" && level != ProtocolLevel5) || strings.ContainsAny(topic, "+#") {
 		return Publish{}, ErrMalformed
 	}
 	rest := body[n:]
@@ -225,6 +298,13 @@ func parsePublish(flags byte, body []byte) (Publish, error) {
 		}
 		rest = rest[2:]
 	}
+	var props []byte
+	if level == ProtocolLevel5 {
+		props, rest, err = takeProps(rest)
+		if err != nil {
+			return Publish{}, err
+		}
+	}
 	return Publish{
 		Dup:      dup,
 		QoS:      qos,
@@ -232,6 +312,7 @@ func parsePublish(flags byte, body []byte) (Publish, error) {
 		Topic:    topic,
 		PacketID: id,
 		Payload:  rest,
+		Props:    props,
 	}, nil
 }
 
@@ -267,6 +348,45 @@ func readVarInt(r io.Reader) (int, []byte, error) {
 	return 0, raw, ErrMalformed
 }
 
+func varIntPrefix(b []byte) (int, []byte, error) {
+	if len(b) == 0 {
+		return 0, nil, ErrMalformed
+	}
+	var value int
+	for i := 0; i < 4 && i < len(b); i++ {
+		value += int(b[i]&0x7f) << (7 * i)
+		if b[i]&0x80 == 0 {
+			return value, b[:i+1], nil
+		}
+	}
+	return 0, nil, ErrMalformed
+}
+
+// takeProps splits a MQTT 5 property block from the front of b.
+// The returned block includes the length prefix and is a subslice of b.
+func takeProps(b []byte) (props, rest []byte, err error) {
+	n, raw, err := varIntPrefix(b)
+	if err != nil {
+		return nil, nil, err
+	}
+	if n > len(b)-len(raw) {
+		return nil, nil, ErrMalformed
+	}
+	end := len(raw) + n
+	return b[:end], b[end:], nil
+}
+
+func propsExact(b []byte) error {
+	_, rest, err := takeProps(b)
+	if err != nil {
+		return err
+	}
+	if len(rest) != 0 {
+		return ErrMalformed
+	}
+	return nil
+}
+
 func putVarInt(n int) []byte {
 	if n < 0 {
 		n = 0
@@ -287,21 +407,28 @@ func putVarInt(n int) []byte {
 
 // EncodePublish builds one PUBLISH. QoS 0 omits the packet id.
 // QoS 1 and 2 keep the packet id the caller supplies.
+// A nil Props encodes MQTT 3.1.1. A non-nil Props is copied after the
+// variable header and before the payload, unchanged.
 func EncodePublish(p Publish) ([]byte, error) {
 	if p.QoS > 2 || (p.QoS == 0 && p.Dup) {
 		return nil, ErrMalformed
 	}
-	if p.Topic == "" || strings.ContainsAny(p.Topic, "+#") {
+	if (p.Topic == "" && p.Props == nil) || strings.ContainsAny(p.Topic, "+#") {
 		return nil, ErrMalformed
 	}
 	if p.QoS > 0 && p.PacketID == 0 {
 		return nil, ErrMalformed
 	}
+	if p.Props != nil {
+		if _, rest, err := takeProps(p.Props); err != nil || len(rest) != 0 {
+			return nil, ErrMalformed
+		}
+	}
 	topic, err := encodeString(p.Topic)
 	if err != nil {
 		return nil, err
 	}
-	bodyLen := len(topic) + len(p.Payload)
+	bodyLen := len(topic) + len(p.Props) + len(p.Payload)
 	if p.QoS > 0 {
 		bodyLen += 2
 	}
@@ -321,6 +448,7 @@ func EncodePublish(p Publish) ([]byte, error) {
 	if p.QoS > 0 {
 		out = append(out, byte(p.PacketID>>8), byte(p.PacketID))
 	}
+	out = append(out, p.Props...)
 	out = append(out, p.Payload...)
 	return out, nil
 }
@@ -335,7 +463,8 @@ func encodeString(s string) ([]byte, error) {
 	return b, nil
 }
 
-// EncodePUBACK is the MQTT 3.1.1 PUBACK for a packet id.
+// EncodePUBACK is the PUBACK for a packet id with no reason code and no properties.
+// MQTT 5 treats that short form as Success. MQTT 3.1.1 has no other form.
 func EncodePUBACK(id uint16) []byte {
 	return []byte{TypePuback << 4, 0x02, byte(id >> 8), byte(id)}
 }
@@ -343,4 +472,11 @@ func EncodePUBACK(id uint16) []byte {
 // EncodeDisconnect is the MQTT 3.1.1 DISCONNECT. It has no reason code.
 func EncodeDisconnect() []byte {
 	return []byte{TypeDisconnect << 4, 0x00}
+}
+
+// EncodeDisconnect5 is a MQTT 5 DISCONNECT with a reason code and an empty
+// property block. ReasonNormal does not provoke a Will. The reason byte is
+// always present so the peer can tell this from a TCP close.
+func EncodeDisconnect5(reason byte) []byte {
+	return []byte{TypeDisconnect << 4, 0x02, reason, 0x00}
 }
