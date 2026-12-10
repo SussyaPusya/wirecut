@@ -1,0 +1,7 @@
+version: 1
+rules:
+  - name: extra
+    match:
+      protocol: websocket
+      direction: client_to_upstream
+    extra: true

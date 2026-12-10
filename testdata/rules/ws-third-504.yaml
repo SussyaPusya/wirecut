@@ -1,0 +1,12 @@
+version: 1
+rules:
+  - name: ws-third-504
+    match:
+      protocol: websocket
+      path: /feed
+      direction: upstream_to_client
+      index: 3
+    delay: 2s
+    close:
+      code: 1011
+      reason: "504"

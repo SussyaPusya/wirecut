@@ -1,0 +1,13 @@
+version: 1
+rules:
+  - name: grpc-third-504
+    match:
+      protocol: grpc
+      service: demo.v1.Events
+      method: Watch
+      direction: upstream_to_client
+      index: 3
+    delay: 2s
+    grpc_status:
+      code: UNAVAILABLE
+      message: "504"

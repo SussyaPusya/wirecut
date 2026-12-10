@@ -1,0 +1,9 @@
+version: 1
+rules:
+  - name: bad-close
+    match:
+      protocol: websocket
+      direction: upstream_to_client
+    close:
+      code: 1005
+      reason: "no"

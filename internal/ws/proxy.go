@@ -18,7 +18,9 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/SussyaPusya/wirecut/internal/clock"
 	"github.com/SussyaPusya/wirecut/internal/proxy"
+	"github.com/SussyaPusya/wirecut/internal/rules"
 )
 
 // ErrBind is returned when the listen address cannot be opened.
@@ -28,6 +30,8 @@ var ErrBind = errors.New("bind")
 type Result struct {
 	Oversize    int64
 	BufferBytes int64
+	Counts      []rules.Count
+	Started     bool
 }
 
 // Server is the WebSocket relay. TLS is not terminated here.
@@ -45,6 +49,8 @@ type Server struct {
 	Logger          *slog.Logger
 	Stdout          io.Writer
 	Stderr          io.Writer
+	Engine          *rules.Engine
+	Clock           clock.Clock
 
 	log      *slog.Logger
 	budget   *proxy.Budget
@@ -118,20 +124,29 @@ func (s *Server) normalize() error {
 
 // Serve listens, writes addr=<ip:port> as the first stdout line, and relays
 // until ctx is cancelled. Shutdown waits at most Grace for open streams.
-func (s *Server) Serve(ctx context.Context) (Result, error) {
-	if err := s.normalize(); err != nil {
+func (s *Server) Serve(ctx context.Context) (res Result, err error) {
+	if err = s.normalize(); err != nil {
 		return Result{}, err
 	}
 
-	ln, err := net.Listen("tcp", s.Listen)
-	if err != nil {
-		return Result{}, fmt.Errorf("%w: %s: %v", ErrBind, s.Listen, err)
+	ln, listenErr := net.Listen("tcp", s.Listen)
+	if listenErr != nil {
+		return Result{}, fmt.Errorf("%w: %s: %v", ErrBind, s.Listen, listenErr)
 	}
 
-	if err := writeAddr(s.Stdout, ln.Addr().String()); err != nil {
+	if err = writeAddr(s.Stdout, ln.Addr().String()); err != nil {
 		_ = ln.Close()
 		return Result{}, err
 	}
+	res.Started = true
+	defer func() {
+		res.Oversize = s.oversize.Load()
+		res.BufferBytes = s.budget.Used()
+		if s.Engine != nil {
+			res.Counts = s.Engine.Counts()
+		}
+		s.logExit()
+	}()
 
 	httpSrv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -153,9 +168,8 @@ func (s *Server) Serve(ctx context.Context) (Result, error) {
 	}()
 
 	select {
-	case err := <-errCh:
-		s.logExit()
-		return s.result(), err
+	case err = <-errCh:
+		return res, err
 	case <-ctx.Done():
 	}
 
@@ -167,19 +181,15 @@ func (s *Server) Serve(ctx context.Context) (Result, error) {
 		_ = httpSrv.Close()
 	}
 	serveErr := <-errCh
-	s.logExit()
-	if serveErr != nil {
-		return s.result(), serveErr
-	}
-	return s.result(), nil
-}
-
-func (s *Server) result() Result {
-	return Result{Oversize: s.oversize.Load(), BufferBytes: s.budget.Used()}
+	return res, serveErr
 }
 
 func (s *Server) logExit() {
-	s.log.Info("exit", "oversize", s.oversize.Load(), "buffer_bytes", s.budget.Used())
+	var rewriteErrors int64
+	if s.Engine != nil {
+		rewriteErrors = s.Engine.RewriteErrors()
+	}
+	s.log.Info("exit", "oversize", s.oversize.Load(), "buffer_bytes", s.budget.Used(), "rewrite_errors", rewriteErrors)
 }
 
 func writeAddr(w io.Writer, addr string) error {
@@ -223,7 +233,7 @@ func (s *Server) handle(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			return
 		}
 		defer client.CloseNow()
-		s.serveStub(connCtx, client, id, route)
+		relay(connCtx, client, nil, s, id, route)
 		return
 	}
 
@@ -257,16 +267,7 @@ func (s *Server) handle(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		return
 	}
 	defer client.CloseNow()
-
-	client.SetReadLimit(s.MaxMessageBytes)
-	up.SetReadLimit(s.MaxMessageBytes)
-	relay(connCtx, client, up, &session{
-		srv:    s,
-		id:     id,
-		route:  route,
-		slots:  s.QueueSlots,
-		budget: s.budget,
-	})
+	relay(connCtx, client, up, s, id, route)
 }
 
 func (s *Server) upstreamURL(r *http.Request) string {

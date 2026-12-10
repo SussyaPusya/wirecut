@@ -1,0 +1,7 @@
+version: 1
+rules:
+  - name: too-long
+    match:
+      protocol: websocket
+      direction: upstream_to_client
+    delay: 6m

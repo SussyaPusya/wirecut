@@ -1,5 +1,10 @@
 // Command wirecut proxies one long-lived stream.
-// Exit codes: 0 clean shutdown, 1 failure or forced signal, 2 usage, 3 bind.
+// Exit codes:
+//
+//	0  SIGINT/SIGTERM handled, grace elapsed, every -expect matched, strict counters clear
+//	1  expect mismatch, strict violation, forced second signal, or recovered panic
+//	2  flags, YAML, or a forbidden cleartext listen address
+//	3  bind failed
 package main
 
 import (
