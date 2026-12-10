@@ -1,0 +1,294 @@
+package ws
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/SussyaPusya/wirecut/internal/proxy"
+)
+
+// ErrBind is returned when the listen address cannot be opened.
+var ErrBind = errors.New("bind")
+
+// Result is what remains accounted for after the listener stops.
+type Result struct {
+	Oversize    int64
+	BufferBytes int64
+}
+
+// Server is the WebSocket relay. TLS is not terminated here.
+type Server struct {
+	Listen          string
+	Upstream        string
+	UpstreamPath    string
+	MaxMessageBytes int64
+	QueueSlots      int
+	MaxBufferBytes  int64
+	MaxStreams      int
+	InspectSlots    int
+	Print           bool
+	Grace           time.Duration
+	Logger          *slog.Logger
+	Stdout          io.Writer
+	Stderr          io.Writer
+
+	log      *slog.Logger
+	budget   *proxy.Budget
+	ring     *proxy.Ring
+	oversize atomic.Int64
+	streams  atomic.Uint64
+	gate     streamGate
+	outMu    sync.Mutex
+}
+
+type streamGate struct {
+	mu  sync.Mutex
+	n   int
+	max int
+}
+
+func (g *streamGate) acquire() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.n >= g.max {
+		return false
+	}
+	g.n++
+	return true
+}
+
+func (g *streamGate) release() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.n > 0 {
+		g.n--
+	}
+}
+
+func (s *Server) normalize() error {
+	if s.MaxMessageBytes <= 0 {
+		return errors.New("max message size must be positive")
+	}
+	if s.QueueSlots <= 0 {
+		return errors.New("queue slots must be positive")
+	}
+	if s.MaxBufferBytes <= 0 {
+		return errors.New("max buffer size must be positive")
+	}
+	if s.MaxMessageBytes > s.MaxBufferBytes {
+		return errors.New("max message size exceeds the buffer budget")
+	}
+	if s.MaxStreams <= 0 {
+		return errors.New("max streams must be positive")
+	}
+	if s.InspectSlots < 0 {
+		return errors.New("inspect slots must not be negative")
+	}
+	if s.Grace < 0 {
+		return errors.New("grace must not be negative")
+	}
+	if s.Stdout == nil || s.Stderr == nil {
+		return errors.New("stdout and stderr are required")
+	}
+	s.Upstream = strings.TrimSpace(s.Upstream)
+	s.UpstreamPath = strings.TrimSpace(s.UpstreamPath)
+	if s.Logger == nil {
+		s.Logger = slog.New(slog.NewTextHandler(s.Stderr, nil))
+	}
+	s.log = s.Logger
+	s.budget = proxy.NewBudget(s.MaxBufferBytes)
+	s.ring = proxy.NewRing(s.InspectSlots)
+	s.gate.max = s.MaxStreams
+	return nil
+}
+
+// Serve listens, writes addr=<ip:port> as the first stdout line, and relays
+// until ctx is cancelled. Shutdown waits at most Grace for open streams.
+func (s *Server) Serve(ctx context.Context) (Result, error) {
+	if err := s.normalize(); err != nil {
+		return Result{}, err
+	}
+
+	ln, err := net.Listen("tcp", s.Listen)
+	if err != nil {
+		return Result{}, fmt.Errorf("%w: %s: %v", ErrBind, s.Listen, err)
+	}
+
+	if err := writeAddr(s.Stdout, ln.Addr().String()); err != nil {
+		_ = ln.Close()
+		return Result{}, err
+	}
+
+	httpSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			s.handle(ctx, w, r)
+		}),
+		ReadHeaderTimeout: 30 * time.Second,
+		ErrorLog:          log.New(s.Stderr, "", 0),
+		// Empty map disables automatic HTTP/2. WebSocket v1 is HTTP/1.1 only.
+		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		err := httpSrv.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		errCh <- err
+	}()
+
+	select {
+	case err := <-errCh:
+		s.logExit()
+		return s.result(), err
+	case <-ctx.Done():
+	}
+
+	// Shutdown waits for handlers, which release the buffer before returning.
+	shCtx, cancel := context.WithTimeout(context.Background(), s.Grace)
+	defer cancel()
+	shutErr := httpSrv.Shutdown(shCtx)
+	if shutErr != nil {
+		_ = httpSrv.Close()
+	}
+	serveErr := <-errCh
+	s.logExit()
+	if serveErr != nil {
+		return s.result(), serveErr
+	}
+	return s.result(), nil
+}
+
+func (s *Server) result() Result {
+	return Result{Oversize: s.oversize.Load(), BufferBytes: s.budget.Used()}
+}
+
+func (s *Server) logExit() {
+	s.log.Info("exit", "oversize", s.oversize.Load(), "buffer_bytes", s.budget.Used())
+}
+
+func writeAddr(w io.Writer, addr string) error {
+	if _, err := fmt.Fprintf(w, "addr=%s\n", addr); err != nil {
+		return err
+	}
+	if syncer, ok := w.(interface{ Sync() error }); ok {
+		_ = syncer.Sync()
+	}
+	return nil
+}
+
+func (s *Server) handle(ctx context.Context, w http.ResponseWriter, r *http.Request) {
+	if !s.gate.acquire() {
+		http.Error(w, "too many streams", http.StatusServiceUnavailable)
+		return
+	}
+	defer s.gate.release()
+
+	connCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	if ext := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Extensions")); ext != "" {
+		s.log.Info("extension_rejected", "offered", ext)
+	}
+
+	route := r.URL.Path
+	if route == "" {
+		route = "/"
+	}
+	id := s.streams.Add(1)
+
+	if s.Upstream == "" {
+		client, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			Subprotocols:       offeredSubprotocols(r),
+			InsecureSkipVerify: true,
+			CompressionMode:    websocket.CompressionDisabled,
+		})
+		if err != nil {
+			s.log.Info("client_accept_failed", "err", err.Error())
+			return
+		}
+		defer client.CloseNow()
+		s.serveStub(connCtx, client, id, route)
+		return
+	}
+
+	upURL := s.upstreamURL(r)
+	up, resp, err := websocket.Dial(connCtx, upURL, &websocket.DialOptions{
+		HTTPHeader:      forwardHeaders(r.Header),
+		Subprotocols:    offeredSubprotocols(r),
+		CompressionMode: websocket.CompressionDisabled,
+	})
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		s.log.Info("upstream_unavailable", "upstream", upURL, "err", err.Error())
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+		return
+	}
+	defer up.CloseNow()
+
+	var selected []string
+	if sp := up.Subprotocol(); sp != "" {
+		selected = []string{sp}
+	}
+	client, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		Subprotocols:       selected,
+		InsecureSkipVerify: true,
+		CompressionMode:    websocket.CompressionDisabled,
+	})
+	if err != nil {
+		s.log.Info("client_accept_failed", "err", err.Error())
+		return
+	}
+	defer client.CloseNow()
+
+	client.SetReadLimit(s.MaxMessageBytes)
+	up.SetReadLimit(s.MaxMessageBytes)
+	relay(connCtx, client, up, &session{
+		srv:    s,
+		id:     id,
+		route:  route,
+		slots:  s.QueueSlots,
+		budget: s.budget,
+	})
+}
+
+func (s *Server) upstreamURL(r *http.Request) string {
+	u := url.URL{Scheme: "ws", Host: s.Upstream}
+	if s.UpstreamPath != "" {
+		path := s.UpstreamPath
+		if !strings.HasPrefix(path, "/") {
+			path = "/" + path
+		}
+		if i := strings.Index(path, "?"); i >= 0 {
+			u.Path = path[:i]
+			u.RawQuery = path[i+1:]
+		} else {
+			u.Path = path
+			u.RawQuery = r.URL.RawQuery
+		}
+	} else {
+		u.Path = r.URL.Path
+		u.RawQuery = r.URL.RawQuery
+	}
+	if u.Path == "" {
+		u.Path = "/"
+	}
+	return u.String()
+}
