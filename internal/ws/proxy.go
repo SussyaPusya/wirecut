@@ -26,6 +26,10 @@ import (
 // ErrBind is returned when the listen address cannot be opened.
 var ErrBind = errors.New("bind")
 
+// AfterFunc handles one accepted WebSocket pair in place of the data relay.
+// Ping and pong stay inside the WebSocket library.
+type AfterFunc func(ctx context.Context, client, upstream *websocket.Conn, id uint64, route string)
+
 // Result is what remains accounted for after the listener stops.
 type Result struct {
 	Oversize    int64
@@ -58,6 +62,12 @@ type Server struct {
 	Clock       clock.Clock
 	TLS         *tls.Config
 	UpstreamTLS *tls.Config
+	// After, when set, handles the accepted pair instead of the data relay.
+	// WebSocket stays the transport: ping and pong are not delivered here.
+	// client and upstream are both set. The function returns when the pair ends.
+	// The caller owns rule counters and the exit log; this server does not log
+	// them again.
+	After AfterFunc
 
 	log            *slog.Logger
 	upstreamClient *http.Client
@@ -183,7 +193,11 @@ func (s *Server) Serve(ctx context.Context) (res Result, err error) {
 		if s.Engine != nil {
 			res.Counts = s.Engine.Counts()
 		}
-		s.logExit()
+		// A transport callback keeps its own counters. Logging the unused
+		// relay budget here would report oversize as zero.
+		if s.After == nil {
+			s.logExit()
+		}
 	}()
 
 	httpSrv := &http.Server{
@@ -310,6 +324,12 @@ func (s *Server) handle(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		return
 	}
 	defer client.CloseNow()
+	client.SetReadLimit(s.MaxMessageBytes)
+	up.SetReadLimit(s.MaxMessageBytes)
+	if s.After != nil {
+		s.After(connCtx, client, up, id, route)
+		return
+	}
 	relay(connCtx, client, up, s, id, route)
 }
 

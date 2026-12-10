@@ -11,7 +11,7 @@ import (
 )
 
 // Listener builds the TLS config for a protocol listener.
-// protocol is websocket, grpc, or mqtt. WebSocket does not offer h2.
+// protocol is websocket, grpc, mqtt, or mqtt-ws. WebSocket and mqtt-ws do not offer h2.
 // MQTT accepts the client's ALPN, including an unknown value, and logs it once.
 // advertise is the leaf name when the client sends no SNI.
 func (ca *CA) Listener(protocol, advertise string, log *slog.Logger) *tls.Config {

@@ -43,7 +43,12 @@
 // not provoked. On MQTT 5 that DISCONNECT carries a reason code (default 0x00).
 // PINGREQ and QoS acknowledgements do not wait behind a delayed PUBLISH.
 // Shared subscriptions and retained messages are forwarded as the original bytes.
-// MQTT over WebSocket is a later slice.
+//
+// MQTT over WebSocket (-protocol=mqtt-ws) is that same splice. WebSocket is the
+// transport: one binary message carries one MQTT control packet, and the packet
+// uses the MQTT codec and rules. A text frame closes the connection. A message
+// over the size limit closes it as well. -upstream is required. There is no
+// second MQTT implementation for this transport.
 //
 // gRPC without -tls speaks HTTP/2 cleartext (h2c). With -tls the ALPN is h2.
 // WebSocket stays HTTP/1.1 and does not offer h2. HTTP/3 is not used.
@@ -193,7 +198,7 @@ func prepareProxy(ctx context.Context, cmd string, args []string, stdout, stderr
 	fs.SetOutput(stderr)
 	listen := fs.String("listen", "", "listen address host:port (required; no default)")
 	upstream := fs.String("upstream", "", "upstream host:port; empty is stub mode for websocket and grpc")
-	protocol := fs.String("protocol", "", "protocol (required): websocket, grpc, or mqtt")
+	protocol := fs.String("protocol", "", "protocol (required): websocket, grpc, mqtt, or mqtt-ws")
 	upstreamPath := fs.String("upstream-path", "", "replace the WebSocket path; client query is kept when this has no query")
 	maxMessage := fs.Int64("max-message-bytes", proxy.DefaultMaxMessageBytes, "maximum assembled message size")
 	queueSlots := fs.Int("queue-slots", proxy.DefaultQueueSlots, "queue slots per direction")
@@ -226,7 +231,7 @@ func prepareProxy(ctx context.Context, cmd string, args []string, stdout, stderr
 	var expect expectFlags
 	fs.Var(&expect, "expect", "name=count checked on exit after SIGINT or SIGTERM; repeatable")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "usage: wirecut %s -listen host:port -protocol websocket|grpc|mqtt [-upstream host:port] [-tls off|mitm|cert] [-rules file.yaml] [-proto file|dir] [-descriptor-set file] [-reflect] [-expect name=count]\n", cmd)
+		fmt.Fprintf(stderr, "usage: wirecut %s -listen host:port -protocol websocket|grpc|mqtt|mqtt-ws [-upstream host:port] [-tls off|mitm|cert] [-rules file.yaml] [-proto file|dir] [-descriptor-set file] [-reflect] [-expect name=count]\n", cmd)
 		if cmd == "tui" {
 			fmt.Fprintln(stderr, "stdout must be a terminal. The view lists streams while messages keep moving.")
 		}
@@ -252,12 +257,12 @@ func prepareProxy(ctx context.Context, cmd string, args []string, stdout, stderr
 		return runConfig{}, ExitUsage
 	}
 	switch *protocol {
-	case "websocket", "grpc", "mqtt":
+	case "websocket", "grpc", "mqtt", "mqtt-ws":
 	default:
 		fmt.Fprintf(stderr, "protocol %q is not supported\n", *protocol)
 		return runConfig{}, ExitUsage
 	}
-	if *protocol == "mqtt" && strings.TrimSpace(*upstream) == "" {
+	if (*protocol == "mqtt" || *protocol == "mqtt-ws") && strings.TrimSpace(*upstream) == "" {
 		fmt.Fprintln(stderr, "mqtt requires -upstream")
 		return runConfig{}, ExitUsage
 	}
@@ -504,10 +509,11 @@ type proxyOpts struct {
 
 func serveProxy(ctx context.Context, protocol string, o proxyOpts) (bool, []rules.Count, int64, int64, error) {
 	switch protocol {
-	case "mqtt":
+	case "mqtt", "mqtt-ws":
 		res, err := (&mqtt.Server{
 			Listen:          o.listen,
 			Upstream:        o.upstream,
+			UpstreamPath:    o.upstreamPath,
 			MaxMessageBytes: o.maxMessage,
 			QueueSlots:      o.queueSlots,
 			MaxBufferBytes:  o.maxBuffer,
@@ -522,6 +528,7 @@ func serveProxy(ctx context.Context, protocol string, o proxyOpts) (bool, []rule
 			Engine:          o.engine,
 			TLS:             o.listenerTLS,
 			UpstreamTLS:     o.upstreamTLS,
+			WebSocket:       protocol == "mqtt-ws",
 		}).Serve(ctx)
 		return res.Started, res.Counts, res.Oversize, res.SkippedQoS2, err
 	case "grpc":

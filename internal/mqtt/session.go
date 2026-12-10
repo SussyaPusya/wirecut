@@ -17,7 +17,16 @@ import (
 // errStop ends the writer after it has already closed the session.
 var errStop = errors.New("stop")
 
-// session is one client TCP connection spliced to the broker.
+// link is one side of a splice. Write sends one MQTT control packet.
+// Next reads one control packet. TCP reads from the byte stream. WebSocket
+// reads one binary message and requires that message to be exactly one packet.
+type link interface {
+	Write(b []byte) error
+	Close() error
+	Next(max int, level byte) (packet.Packet, error)
+}
+
+// session is one client connection spliced to the broker.
 // The reader never sleeps on a rule delay. The writer of that direction does,
 // and it keeps draining the control queue while it waits.
 type session struct {
@@ -25,13 +34,14 @@ type session struct {
 	id     uint64
 	ctx    context.Context
 	cancel context.CancelFunc
-	client *lockedConn
-	up     *lockedConn
+	client link
+	up     link
 	lanes  *lanes
 	clock  clock.Clock
 	engine *rules.Engine
 	max    int
 	level  byte
+	proto  string
 	pubN   [3]uint64
 	once   sync.Once
 }
@@ -58,14 +68,25 @@ func (c *lockedConn) Read(b []byte) (int, error) {
 	return c.c.Read(b)
 }
 
-func (s *session) src(dir proxy.Direction) *lockedConn {
+func (c *lockedConn) Close() error {
+	if c == nil || c.c == nil {
+		return net.ErrClosed
+	}
+	return c.c.Close()
+}
+
+func (c *lockedConn) Next(max int, level byte) (packet.Packet, error) {
+	return packet.ReadAtLevel(c, max, level)
+}
+
+func (s *session) src(dir proxy.Direction) link {
 	if dir == proxy.ClientToUpstream {
 		return s.client
 	}
 	return s.up
 }
 
-func (s *session) dst(dir proxy.Direction) *lockedConn {
+func (s *session) dst(dir proxy.Direction) link {
 	if dir == proxy.ClientToUpstream {
 		return s.up
 	}
@@ -104,8 +125,8 @@ func (s *session) run() {
 func (s *session) stop() {
 	s.once.Do(func() {
 		s.cancel()
-		_ = s.client.c.Close()
-		_ = s.up.c.Close()
+		_ = s.client.Close()
+		_ = s.up.Close()
 	})
 }
 
@@ -125,12 +146,15 @@ func (s *session) read(dir proxy.Direction) {
 	defer s.lanes.markReader(dir)
 	src := s.src(dir)
 	for {
-		pkt, err := packet.ReadAtLevel(src, s.max, s.level)
+		pkt, err := src.Next(s.max, s.level)
 		if err != nil {
 			if errors.Is(err, packet.ErrOversize) {
 				s.srv.oversize.Add(1)
 				s.srv.log.Info("oversize", "stream", s.id, "dir", dir.String())
 				s.disconnectBoth(packet.ReasonPacketTooLarge)
+			} else if errors.Is(err, errTextFrame) {
+				s.srv.log.Info("text_frame", "stream", s.id, "dir", dir.String())
+				s.disconnectBoth(packet.ReasonNormal)
 			} else if !quietRead(err, s.ctx) {
 				s.srv.log.Info("malformed_packet", "stream", s.id, "dir", dir.String(), "err", err.Error())
 			}
@@ -184,7 +208,7 @@ func (s *session) enqueue(dir proxy.Direction, pkt packet.Packet) error {
 	var dec rules.Decision
 	if s.engine != nil {
 		dec = s.engine.Decide(rules.Input{
-			Protocol: "mqtt",
+			Protocol: s.proto,
 			Msg:      msg,
 			Topic:    pub.Topic,
 			QoS:      &qos,
