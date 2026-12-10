@@ -1,5 +1,6 @@
 // Package grpcproxy proxies one gRPC RPC over HTTP/2.
-// The listener is h2c. TLS is a later slice. HTTP/3 is not used.
+// The listener is h2c when TLS is nil. With TLS the ALPN is h2.
+// HTTP/3 is not used.
 // A length-prefixed message is the only thing that receives an index.
 // Response headers are already :status 200 by the time a later message can
 // match, so a rule ends the RPC with grpc-status trailers, not an HTTP status.
@@ -7,6 +8,7 @@ package grpcproxy
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +22,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/metadata"
@@ -67,6 +70,12 @@ type Server struct {
 	Schemas *proto.Registry
 	// Reflect asks upstream Server Reflection for methods missing from Schemas.
 	Reflect bool
+	// TLS terminates the listener. Nil keeps h2c.
+	TLS *tls.Config
+	// UpstreamTLS dials upstream with TLS. Nil keeps plaintext.
+	// The client certificate, when set, is the one the operator passed.
+	// This proxy does not obtain a device private key from the client handshake.
+	UpstreamTLS *tls.Config
 
 	log      *slog.Logger
 	budget   *proxy.Budget
@@ -155,8 +164,12 @@ func (s *Server) Serve(ctx context.Context) (res Result, err error) {
 	}
 
 	if s.Upstream != "" {
+		creds := insecure.NewCredentials()
+		if s.UpstreamTLS != nil {
+			creds = credentials.NewTLS(s.UpstreamTLS)
+		}
 		s.conn, err = grpc.NewClient(dialTarget(s.Upstream),
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithTransportCredentials(creds),
 			grpc.WithDisableServiceConfig(),
 			grpc.WithDisableRetry(),
 			grpc.WithStatsHandler(encodingStats{}),
@@ -197,13 +210,17 @@ func (s *Server) Serve(ctx context.Context) (res Result, err error) {
 	// ForceServerCodec keeps the name proto without replacing the process-wide
 	// protobuf codec. UnknownServiceHandler is bidi for every method, which is
 	// also how unary and the one-direction streams look on the wire.
-	s.gs = grpc.NewServer(
+	opts := []grpc.ServerOption{
 		grpc.ForceServerCodec(rawCodec{}),
 		grpc.UnknownServiceHandler(s.handle),
 		grpc.MaxRecvMsgSize(int(s.MaxMessageBytes)),
 		grpc.MaxSendMsgSize(int(s.MaxMessageBytes)),
 		grpc.StatsHandler(encodingStats{}),
-	)
+	}
+	if s.TLS != nil {
+		opts = append(opts, grpc.Creds(credentials.NewTLS(s.TLS)))
+	}
+	s.gs = grpc.NewServer(opts...)
 
 	errCh := make(chan error, 1)
 	go func() {

@@ -34,7 +34,9 @@ type Result struct {
 	Started     bool
 }
 
-// Server is the WebSocket relay. TLS is not terminated here.
+// Server is the WebSocket relay.
+// TLS terminates the listener when set. UpstreamTLS dials the upstream with TLS.
+// Nil on either side is plaintext. WebSocket v1 stays HTTP/1.1 and does not offer h2.
 type Server struct {
 	Listen          string
 	Upstream        string
@@ -51,14 +53,17 @@ type Server struct {
 	Stderr          io.Writer
 	Engine          *rules.Engine
 	Clock           clock.Clock
+	TLS             *tls.Config
+	UpstreamTLS     *tls.Config
 
-	log      *slog.Logger
-	budget   *proxy.Budget
-	ring     *proxy.Ring
-	oversize atomic.Int64
-	streams  atomic.Uint64
-	gate     streamGate
-	outMu    sync.Mutex
+	log            *slog.Logger
+	upstreamClient *http.Client
+	budget         *proxy.Budget
+	ring           *proxy.Ring
+	oversize       atomic.Int64
+	streams        atomic.Uint64
+	gate           streamGate
+	outMu          sync.Mutex
 }
 
 type streamGate struct {
@@ -119,6 +124,23 @@ func (s *Server) normalize() error {
 	s.budget = proxy.NewBudget(s.MaxBufferBytes)
 	s.ring = proxy.NewRing(s.InspectSlots)
 	s.gate.max = s.MaxStreams
+	if s.UpstreamTLS != nil && s.Upstream != "" {
+		cfg := s.UpstreamTLS.Clone()
+		s.upstreamClient = &http.Client{
+			Transport: &http.Transport{
+				Proxy: nil,
+				DialContext: (&net.Dialer{
+					Timeout:   30 * time.Second,
+					KeepAlive: 30 * time.Second,
+				}).DialContext,
+				ForceAttemptHTTP2:     false,
+				TLSClientConfig:       cfg,
+				TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
+				IdleConnTimeout:       90 * time.Second,
+				ExpectContinueTimeout: time.Second,
+			},
+		}
+	}
 	return nil
 }
 
@@ -133,6 +155,10 @@ func (s *Server) Serve(ctx context.Context) (res Result, err error) {
 	if listenErr != nil {
 		return Result{}, fmt.Errorf("%w: %s: %v", ErrBind, s.Listen, listenErr)
 	}
+	var serveLn net.Listener = ln
+	if s.TLS != nil {
+		serveLn = tls.NewListener(ln, s.TLS)
+	}
 
 	if err = writeAddr(s.Stdout, ln.Addr().String()); err != nil {
 		_ = ln.Close()
@@ -140,6 +166,11 @@ func (s *Server) Serve(ctx context.Context) (res Result, err error) {
 	}
 	res.Started = true
 	defer func() {
+		if s.upstreamClient != nil {
+			if tr, ok := s.upstreamClient.Transport.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
+		}
 		res.Oversize = s.oversize.Load()
 		res.BufferBytes = s.budget.Used()
 		if s.Engine != nil {
@@ -154,13 +185,14 @@ func (s *Server) Serve(ctx context.Context) (res Result, err error) {
 		}),
 		ReadHeaderTimeout: 30 * time.Second,
 		ErrorLog:          log.New(s.Stderr, "", 0),
-		// Empty map disables automatic HTTP/2. WebSocket v1 is HTTP/1.1 only.
+		// Empty map disables automatic HTTP/2. WebSocket v1 is HTTP/1.1 only,
+		// including when the listener is TLS. Do not speak h2.
 		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		err := httpSrv.Serve(ln)
+		err := httpSrv.Serve(serveLn)
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
 		}
@@ -238,11 +270,15 @@ func (s *Server) handle(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	}
 
 	upURL := s.upstreamURL(r)
-	up, resp, err := websocket.Dial(connCtx, upURL, &websocket.DialOptions{
+	upOpts := &websocket.DialOptions{
 		HTTPHeader:      forwardHeaders(r.Header),
 		Subprotocols:    offeredSubprotocols(r),
 		CompressionMode: websocket.CompressionDisabled,
-	})
+	}
+	if s.upstreamClient != nil {
+		upOpts.HTTPClient = s.upstreamClient
+	}
+	up, resp, err := websocket.Dial(connCtx, upURL, upOpts)
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()
 	}
@@ -271,7 +307,11 @@ func (s *Server) handle(ctx context.Context, w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) upstreamURL(r *http.Request) string {
-	u := url.URL{Scheme: "ws", Host: s.Upstream}
+	scheme := "ws"
+	if s.UpstreamTLS != nil {
+		scheme = "wss"
+	}
+	u := url.URL{Scheme: scheme, Host: s.Upstream}
 	if s.UpstreamPath != "" {
 		path := s.UpstreamPath
 		if !strings.HasPrefix(path, "/") {

@@ -40,7 +40,11 @@ func TestUsage(t *testing.T) {
 		{name: "proxy missing listen", args: []string{"proxy", "-protocol", "websocket"}},
 		{name: "proxy missing protocol", args: []string{"proxy", "-listen", "127.0.0.1:0"}},
 		{name: "mqtt not in this slice", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "mqtt"}},
-		{name: "tls not in this slice", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-tls", "mitm"}},
+		{name: "bad tls", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-tls", "nope"}},
+		{name: "cert without files", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-tls", "cert"}},
+		{name: "upstream cert without key", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-upstream", "127.0.0.1:1", "-upstream-tls", "-upstream-cert", "device.pem"}},
+		{name: "upstream tls without upstream", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-upstream-tls"}},
+		{name: "advertise without mitm", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-advertise-name", "app.example"}},
 		{name: "bad print", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-print", "yaml"}},
 		{name: "public cleartext", args: []string{"proxy", "-listen", "0.0.0.0:0", "-protocol", "websocket"}},
 	}
@@ -193,6 +197,119 @@ func TestGRPCProxyStub(t *testing.T) {
 	case code := <-codeCh:
 		if code != 0 {
 			t.Fatalf("exit = %d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("proxy did not exit")
+	}
+}
+
+func TestCleartextOnlyWhenTLSOff(t *testing.T) {
+	off := tlsSettings{mode: "off", listen: "0.0.0.0:80"}
+	if err := off.validate(); err == nil {
+		t.Fatal("expected cleartext to be refused")
+	}
+	off.allowClear = true
+	if err := off.validate(); err != nil {
+		t.Fatal(err)
+	}
+	loop := tlsSettings{mode: "off", listen: "127.0.0.1:80"}
+	if err := loop.validate(); err != nil {
+		t.Fatal(err)
+	}
+	mitm := tlsSettings{mode: "mitm", listen: "0.0.0.0:443"}
+	if err := mitm.validate(); err != nil {
+		t.Fatal(err)
+	}
+	cert := tlsSettings{mode: "cert", listen: "192.0.2.10:443", certFile: "c.pem", keyFile: "c.key"}
+	if err := cert.validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCACommands(t *testing.T) {
+	home := t.TempDir()
+	var out, errBuf bytes.Buffer
+	code := Execute(context.Background(), []string{"ca"}, &out, &errBuf)
+	if code != ExitUsage || out.Len() != 0 {
+		t.Fatalf("code = %d stdout=%q stderr=%s", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = Execute(context.Background(), []string{"ca", "path", "-home", home}, &out, &errBuf)
+	if code != ExitOK || errBuf.Len() != 0 {
+		t.Fatalf("path code = %d stdout=%q stderr=%s", code, out.String(), errBuf.String())
+	}
+	wantPath := filepath.Join(home, "ca.pem")
+	if out.String() != wantPath+"\n" {
+		t.Fatalf("path stdout = %q", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = Execute(context.Background(), []string{"ca", "init", "-home", home}, &out, &errBuf)
+	if code != ExitOK || out.Len() != 0 {
+		t.Fatalf("init code = %d stdout=%q stderr=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH") || !strings.Contains(errBuf.String(), "SSL_CERT_FILE") {
+		t.Fatalf("init stderr = %s", errBuf.String())
+	}
+	info, err := os.Stat(filepath.Join(home, "ca.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("key mode = %o", info.Mode().Perm())
+	}
+	first, err := os.ReadFile(wantPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = Execute(context.Background(), []string{"ca", "init", "-home", home}, &out, &errBuf)
+	if code != ExitOK || out.Len() != 0 {
+		t.Fatalf("second init code = %d stdout=%q stderr=%s", code, out.String(), errBuf.String())
+	}
+	second, err := os.ReadFile(wantPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(first) != string(second) {
+		t.Fatal("ca init rewrote an existing CA")
+	}
+}
+
+func TestMITMListenerStarts(t *testing.T) {
+	t.Setenv("WIRECUT_HOME", t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	var stderr bytes.Buffer
+	codeCh := make(chan int, 1)
+	go func() {
+		codeCh <- Execute(ctx, []string{
+			"proxy", "-listen", "127.0.0.1:0", "-protocol", "grpc", "-tls", "mitm", "-grace", "0",
+		}, pw, &stderr)
+		_ = pw.Close()
+	}()
+	line, err := bufio.NewReader(pr).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "addr=") {
+		cancel()
+		t.Fatalf("addr = %q err=%v stderr=%s", line, err, stderr.String())
+	}
+	if strings.Contains(line, "GRPC_DEFAULT") || strings.Contains(line, "SSL_CERT_FILE") {
+		t.Fatalf("stdout = %q", line)
+	}
+	if !strings.Contains(stderr.String(), "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH") || !strings.Contains(stderr.String(), "SSL_CERT_FILE") {
+		cancel()
+		t.Fatalf("stderr = %s", stderr.String())
+	}
+	cancel()
+	select {
+	case code := <-codeCh:
+		if code != 0 {
+			t.Fatalf("exit = %d stderr=%s", code, stderr.String())
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("proxy did not exit")

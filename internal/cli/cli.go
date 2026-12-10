@@ -1,5 +1,30 @@
 // Package cli parses the wirecut command line.
-// gRPC listens with HTTP/2 cleartext (h2c). MQTT, TLS interception, and the TUI are not in this slice.
+//
+//	wirecut version
+//	wirecut check -rules file.yaml [-rules file2.yaml]
+//	wirecut ca init [-home dir]
+//	wirecut ca path [-home dir]
+//	wirecut proxy [flags]
+//
+// Listener TLS is -tls=off|mitm|cert, default off.
+// off is plaintext. A non-loopback address exits 2 unless -allow-cleartext-public is set.
+// mitm keeps a CA in WIRECUT_HOME or ~/.wirecut (ca.pem and ca.key mode 0600).
+// `ca init` creates it when missing; `proxy -tls=mitm` creates it lazily.
+// `ca path` prints the ca.pem path and nothing else.
+// The leaf lasts 24 hours and comes from SNI, or from -advertise-name when SNI is empty.
+// The CA is not installed into the OS, Android, or iOS trust store.
+// gRPC and WebSocket share that CA. gRPC clients often ignore the system store:
+// set GRPC_DEFAULT_SSL_ROOTS_FILE_PATH and SSL_CERT_FILE to the PEM from `wirecut ca path`.
+// cert uses the files from -tls-cert and -tls-key.
+//
+// Upstream TLS is a different switch, -upstream-tls, default false.
+// Name checking uses -upstream-ca or the process roots. -upstream-insecure skips it
+// and logs one warning. Upstream mTLS is -upstream-cert and -upstream-key together.
+// The proxy does not obtain a device private key; the operator passes those files.
+// The same two flags are what MQTT will use. The MQTT protocol is not in this slice.
+//
+// gRPC without -tls speaks HTTP/2 cleartext (h2c). With -tls the ALPN is h2.
+// WebSocket stays HTTP/1.1 and does not offer h2. HTTP/3 is not used.
 //
 // Protobuf schemas are optional and are not on the forwarding path:
 //
@@ -10,10 +35,18 @@
 //
 // A schema that fails to load is exit 2. Reflection being off or unavailable is not an error.
 // rewrite.set is the only action that may replace forwarded protobuf bytes.
+//
+// Exit codes:
+//
+//	0  clean shutdown: expectations matched and strict counters are clear
+//	1  expectation mismatch, strict violation, or a forced second signal
+//	2  flags, YAML, a forbidden cleartext listen address, or TLS configuration
+//	3  bind failed
 package cli
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -30,6 +63,7 @@ import (
 	"github.com/SussyaPusya/wirecut/internal/proto"
 	"github.com/SussyaPusya/wirecut/internal/proxy"
 	"github.com/SussyaPusya/wirecut/internal/rules"
+	"github.com/SussyaPusya/wirecut/internal/tlsx"
 	"github.com/SussyaPusya/wirecut/internal/ws"
 )
 
@@ -49,7 +83,7 @@ const (
 // Execute runs one command. proxy blocks until ctx is cancelled.
 func Execute(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: wirecut <command>\ncommands: proxy, check, version")
+		fmt.Fprintln(stderr, "usage: wirecut <command>\ncommands: proxy, check, ca, version")
 		return ExitUsage
 	}
 	switch args[0] {
@@ -62,6 +96,8 @@ func Execute(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return ExitOK
 	case "check":
 		return checkCmd(args[1:], stderr)
+	case "ca":
+		return caCmd(args[1:], stdout, stderr)
 	case "proxy":
 		return proxyCmd(ctx, args[1:], stdout, stderr)
 	default:
@@ -114,7 +150,15 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	strict := fs.Bool("strict", true, "exit 1 when any message exceeded the size limit")
 	grace := fs.Duration("grace", 5*time.Second, "time to wait for streams after shutdown")
 	allowClear := fs.Bool("allow-cleartext-public", false, "allow -tls=off on a non-loopback listen address")
-	tlsMode := fs.String("tls", "off", "off (tls interception is not in this slice)")
+	tlsMode := fs.String("tls", "off", "off, mitm, or cert (default off). mitm does not install the CA; gRPC clients often ignore the system store and need GRPC_DEFAULT_SSL_ROOTS_FILE_PATH or SSL_CERT_FILE")
+	tlsCert := fs.String("tls-cert", "", "certificate PEM for -tls=cert")
+	tlsKey := fs.String("tls-key", "", "private key PEM for -tls=cert")
+	advertise := fs.String("advertise-name", "", "leaf name when the client sends no SNI; only with -tls=mitm")
+	upstreamTLS := fs.Bool("upstream-tls", false, "dial upstream with TLS; default is plaintext so CI fixtures stay cleartext")
+	upstreamCA := fs.String("upstream-ca", "", "PEM trust anchors for upstream TLS; default is the process trust store")
+	upstreamInsecure := fs.Bool("upstream-insecure", false, "skip upstream TLS name verification")
+	upstreamCert := fs.String("upstream-cert", "", "client certificate for upstream mTLS; the proxy does not obtain a device key")
+	upstreamKey := fs.String("upstream-key", "", "client private key for upstream mTLS, paired with -upstream-cert")
 	var ruleFiles stringList
 	fs.Var(&ruleFiles, "rules", "rules file; repeat to concatenate in order")
 	var descriptorSets stringList
@@ -127,7 +171,7 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	var expect expectFlags
 	fs.Var(&expect, "expect", "name=count checked on exit after SIGINT or SIGTERM; repeatable")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: wirecut proxy -listen host:port -protocol websocket|grpc [-upstream host:port] [-rules file.yaml] [-proto file|dir] [-descriptor-set file] [-reflect] [-expect name=count]")
+		fmt.Fprintln(stderr, "usage: wirecut proxy -listen host:port -protocol websocket|grpc [-upstream host:port] [-tls off|mitm|cert] [-rules file.yaml] [-proto file|dir] [-descriptor-set file] [-reflect] [-expect name=count]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -155,8 +199,22 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "protocol %q is not supported\n", *protocol)
 		return ExitUsage
 	}
-	if *tlsMode != "off" {
-		fmt.Fprintf(stderr, "tls %q is not supported\n", *tlsMode)
+	tlsCfg := tlsSettings{
+		mode:             *tlsMode,
+		certFile:         strings.TrimSpace(*tlsCert),
+		keyFile:          strings.TrimSpace(*tlsKey),
+		advertise:        strings.TrimSpace(*advertise),
+		upstream:         *upstreamTLS,
+		upstreamCA:       strings.TrimSpace(*upstreamCA),
+		upstreamCert:     strings.TrimSpace(*upstreamCert),
+		upstreamKey:      strings.TrimSpace(*upstreamKey),
+		upstreamInsecure: *upstreamInsecure,
+		allowClear:       *allowClear,
+		listen:           strings.TrimSpace(*listen),
+		upstreamAddr:     strings.TrimSpace(*upstream),
+	}
+	if err := tlsCfg.validate(); err != nil {
+		fmt.Fprintln(stderr, err.Error())
 		return ExitUsage
 	}
 	switch *printMode {
@@ -185,10 +243,6 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	if *maxMessage > *maxBuffer {
 		fmt.Fprintln(stderr, "max message size exceeds the buffer budget")
-		return ExitUsage
-	}
-	if !*allowClear && !loopbackListen(*listen) {
-		fmt.Fprintf(stderr, "refusing cleartext listen on %s without -allow-cleartext-public\n", *listen)
 		return ExitUsage
 	}
 	var eng *rules.Engine
@@ -226,6 +280,14 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		handler = slog.NewTextHandler(stderr, opts)
 	}
 	logger := slog.New(handler)
+	if tlsCfg.upstream && tlsCfg.upstreamInsecure {
+		logger.Warn("upstream TLS certificate verification is disabled")
+	}
+	listenerTLS, upstreamDialTLS, terr := tlsCfg.configs(*protocol, stderr, logger)
+	if terr != nil {
+		fmt.Fprintln(stderr, terr.Error())
+		return ExitUsage
+	}
 
 	started, counts, oversize, err := serveProxy(ctx, *protocol, proxyOpts{
 		listen:       strings.TrimSpace(*listen),
@@ -244,6 +306,8 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		engine:       eng,
 		schemas:      schemas,
 		reflect:      *reflectSchema,
+		listenerTLS:  listenerTLS,
+		upstreamTLS:  upstreamDialTLS,
 	})
 	if started {
 		if werr := writeCounts(stdout, counts); werr != nil && err == nil {
@@ -285,6 +349,8 @@ type proxyOpts struct {
 	engine       *rules.Engine
 	schemas      *proto.Registry
 	reflect      bool
+	listenerTLS  *tls.Config
+	upstreamTLS  *tls.Config
 }
 
 func serveProxy(ctx context.Context, protocol string, o proxyOpts) (bool, []rules.Count, int64, error) {
@@ -306,6 +372,8 @@ func serveProxy(ctx context.Context, protocol string, o proxyOpts) (bool, []rule
 			Engine:          o.engine,
 			Schemas:         o.schemas,
 			Reflect:         o.reflect,
+			TLS:             o.listenerTLS,
+			UpstreamTLS:     o.upstreamTLS,
 		}).Serve(ctx)
 		return res.Started, res.Counts, res.Oversize, err
 	default:
@@ -324,6 +392,8 @@ func serveProxy(ctx context.Context, protocol string, o proxyOpts) (bool, []rule
 			Stdout:          o.stdout,
 			Stderr:          o.stderr,
 			Engine:          o.engine,
+			TLS:             o.listenerTLS,
+			UpstreamTLS:     o.upstreamTLS,
 		}).Serve(ctx)
 		return res.Started, res.Counts, res.Oversize, err
 	}
@@ -449,4 +519,152 @@ func isTerminal(w io.Writer) bool {
 		return false
 	}
 	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+func caCmd(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: wirecut ca init [-home dir]\n       wirecut ca path [-home dir]")
+		return ExitUsage
+	}
+	switch args[0] {
+	case "init":
+		return caInit(args[1:], stdout, stderr)
+	case "path":
+		return caPath(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "unknown ca command %q\nusage: wirecut ca init [-home dir]\n       wirecut ca path [-home dir]\n", args[0])
+		return ExitUsage
+	}
+}
+
+func caInit(args []string, stdout, stderr io.Writer) int {
+	home, ok := caHomeFlag("init", args, stderr)
+	if !ok {
+		return ExitUsage
+	}
+	dir, err := tlsx.Dir(home)
+	if err != nil {
+		fmt.Fprintln(stderr, err.Error())
+		return ExitUsage
+	}
+	if _, err := tlsx.Init(dir); err != nil {
+		fmt.Fprintln(stderr, err.Error())
+		return ExitUsage
+	}
+	// stdout stays empty. ca path is the command that prints the PEM path.
+	fmt.Fprintf(stderr, "ca: %s\n%s\n", tlsx.PEMPath(dir), tlsx.TrustHint)
+	return ExitOK
+}
+
+func caPath(args []string, stdout, stderr io.Writer) int {
+	home, ok := caHomeFlag("path", args, stderr)
+	if !ok {
+		return ExitUsage
+	}
+	dir, err := tlsx.Dir(home)
+	if err != nil {
+		fmt.Fprintln(stderr, err.Error())
+		return ExitUsage
+	}
+	fmt.Fprintln(stdout, tlsx.PEMPath(dir))
+	return ExitOK
+}
+
+func caHomeFlag(cmd string, args []string, stderr io.Writer) (string, bool) {
+	fs := flag.NewFlagSet("ca "+cmd, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	home := fs.String("home", "", "CA directory; default is WIRECUT_HOME or ~/.wirecut")
+	fs.Usage = func() {
+		fmt.Fprintf(stderr, "usage: wirecut ca %s [-home dir]\n", cmd)
+		fmt.Fprintln(stderr, "The CA is not installed into the OS trust store.")
+		fmt.Fprintln(stderr, tlsx.TrustHint)
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return "", false
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(stderr, "unexpected argument %q\n", fs.Arg(0))
+		return "", false
+	}
+	return *home, true
+}
+
+type tlsSettings struct {
+	mode             string
+	certFile         string
+	keyFile          string
+	advertise        string
+	upstream         bool
+	upstreamCA       string
+	upstreamCert     string
+	upstreamKey      string
+	upstreamInsecure bool
+	allowClear       bool
+	listen           string
+	upstreamAddr     string
+}
+
+func (s tlsSettings) validate() error {
+	switch s.mode {
+	case "off", "mitm", "cert":
+	default:
+		return fmt.Errorf("tls %q is not supported", s.mode)
+	}
+	if s.mode == "cert" {
+		if s.certFile == "" || s.keyFile == "" {
+			return errors.New("-tls=cert requires -tls-cert and -tls-key")
+		}
+	} else if s.certFile != "" || s.keyFile != "" {
+		return errors.New("-tls-cert and -tls-key require -tls=cert")
+	}
+	if s.advertise != "" && s.mode != "mitm" {
+		return errors.New("-advertise-name requires -tls=mitm")
+	}
+	if (s.upstreamCert != "") != (s.upstreamKey != "") {
+		return errors.New("-upstream-cert and -upstream-key must both be set")
+	}
+	if !s.upstream {
+		if s.upstreamCA != "" || s.upstreamCert != "" || s.upstreamInsecure {
+			return errors.New("upstream TLS flags require -upstream-tls")
+		}
+	} else if s.upstreamAddr == "" {
+		return errors.New("-upstream-tls requires -upstream")
+	}
+	if s.mode == "off" && !s.allowClear && !loopbackListen(s.listen) {
+		return fmt.Errorf("refusing cleartext listen on %s without -allow-cleartext-public", s.listen)
+	}
+	return nil
+}
+
+func (s tlsSettings) configs(protocol string, stderr io.Writer, log *slog.Logger) (listener, upstream *tls.Config, err error) {
+	switch s.mode {
+	case "off":
+	case "mitm":
+		dir, derr := tlsx.Dir("")
+		if derr != nil {
+			return nil, nil, derr
+		}
+		ca, derr := tlsx.Init(dir)
+		if derr != nil {
+			return nil, nil, derr
+		}
+		fmt.Fprintf(stderr, "ca: %s\n%s\n", tlsx.PEMPath(dir), tlsx.TrustHint)
+		listener = ca.Listener(protocol, s.advertise, log)
+	case "cert":
+		listener, err = tlsx.StaticListener(s.certFile, s.keyFile, protocol, log)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if s.upstream {
+		upstream, err = tlsx.Upstream(s.upstreamCA, s.upstreamCert, s.upstreamKey, s.upstreamInsecure)
+		if err != nil {
+			return nil, nil, err
+		}
+		if upstream.ServerName == "" {
+			upstream.ServerName = tlsx.Host(s.upstreamAddr)
+		}
+	}
+	return listener, upstream, nil
 }
