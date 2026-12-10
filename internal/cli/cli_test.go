@@ -39,7 +39,8 @@ func TestUsage(t *testing.T) {
 		{name: "unknown", args: []string{"tui"}},
 		{name: "proxy missing listen", args: []string{"proxy", "-protocol", "websocket"}},
 		{name: "proxy missing protocol", args: []string{"proxy", "-listen", "127.0.0.1:0"}},
-		{name: "mqtt not in this slice", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "mqtt"}},
+		{name: "mqtt without upstream", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "mqtt"}},
+		{name: "mqtt-ws not in this slice", args: []string{"proxy", "-listen", "127.0.0.1:0", "-upstream", "127.0.0.1:1", "-protocol", "mqtt-ws"}},
 		{name: "bad tls", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-tls", "nope"}},
 		{name: "cert without files", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-tls", "cert"}},
 		{name: "upstream cert without key", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-upstream", "127.0.0.1:1", "-upstream-tls", "-upstream-cert", "device.pem"}},
@@ -61,6 +62,14 @@ func TestUsage(t *testing.T) {
 				t.Fatalf("stdout = %q", out.String())
 			}
 		})
+	}
+}
+
+func TestMQTTRequiresUpstream(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	code := Execute(context.Background(), []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "mqtt"}, &out, &errBuf)
+	if code != ExitUsage || out.Len() != 0 || !strings.Contains(errBuf.String(), "mqtt requires -upstream") {
+		t.Fatalf("code = %d, stdout = %q, stderr = %s", code, out.String(), errBuf.String())
 	}
 }
 

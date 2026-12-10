@@ -21,7 +21,17 @@
 // Name checking uses -upstream-ca or the process roots. -upstream-insecure skips it
 // and logs one warning. Upstream mTLS is -upstream-cert and -upstream-key together.
 // The proxy does not obtain a device private key; the operator passes those files.
-// The same two flags are what MQTT will use. The MQTT protocol is not in this slice.
+// The same two flags are what MQTT uses for upstream mTLS.
+//
+// MQTT (-protocol=mqtt) is an inline splice. The client connects to wirecut,
+// and wirecut opens a second TCP connection to -upstream. There is no embedded
+// broker. -upstream is required; without it the process exits 2.
+// The codec is MQTT 3.1.1. A packet a rule does not change is written as the
+// original bytes. Only PUBLISH is indexed. Delay, drop, and rewrite apply to
+// QoS 0 and 1. Dropping QoS 1 sends a PUBACK to the sender. QoS 2 is forwarded
+// unchanged, and a mutation that would have matched increments skipped_qos2.
+// PINGREQ and QoS acknowledgements do not wait behind a delayed PUBLISH.
+// MQTT 5 and MQTT over WebSocket are a later slice.
 //
 // gRPC without -tls speaks HTTP/2 cleartext (h2c). With -tls the ALPN is h2.
 // WebSocket stays HTTP/1.1 and does not offer h2. HTTP/3 is not used.
@@ -40,7 +50,7 @@
 //
 //	0  clean shutdown: expectations matched and strict counters are clear
 //	1  expectation mismatch, strict violation, or a forced second signal
-//	2  flags, YAML, a forbidden cleartext listen address, or TLS configuration
+//	2  flags, YAML, a forbidden cleartext listen address, TLS configuration, or MQTT without -upstream
 //	3  bind failed
 package cli
 
@@ -60,6 +70,7 @@ import (
 	"time"
 
 	"github.com/SussyaPusya/wirecut/internal/grpcproxy"
+	"github.com/SussyaPusya/wirecut/internal/mqtt"
 	"github.com/SussyaPusya/wirecut/internal/proto"
 	"github.com/SussyaPusya/wirecut/internal/proxy"
 	"github.com/SussyaPusya/wirecut/internal/rules"
@@ -138,7 +149,7 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	fs.SetOutput(stderr)
 	listen := fs.String("listen", "", "listen address host:port (required; no default)")
 	upstream := fs.String("upstream", "", "upstream host:port; empty is stub mode for websocket and grpc")
-	protocol := fs.String("protocol", "", "protocol (required): websocket or grpc")
+	protocol := fs.String("protocol", "", "protocol (required): websocket, grpc, or mqtt")
 	upstreamPath := fs.String("upstream-path", "", "replace the WebSocket path; client query is kept when this has no query")
 	maxMessage := fs.Int64("max-message-bytes", proxy.DefaultMaxMessageBytes, "maximum assembled message size")
 	queueSlots := fs.Int("queue-slots", proxy.DefaultQueueSlots, "queue slots per direction")
@@ -147,7 +158,7 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	inspectSlots := fs.Int("inspect-slots", proxy.DefaultInspectSlots, "inspector ring slots")
 	printMode := fs.String("print", "none", "none or messages")
 	logFormat := fs.String("log-format", "", "text or json; default is text on a terminal, otherwise json")
-	strict := fs.Bool("strict", true, "exit 1 when any message exceeded the size limit")
+	strict := fs.Bool("strict", true, "exit 1 when oversize or skipped_qos2 is non-zero")
 	grace := fs.Duration("grace", 5*time.Second, "time to wait for streams after shutdown")
 	allowClear := fs.Bool("allow-cleartext-public", false, "allow -tls=off on a non-loopback listen address")
 	tlsMode := fs.String("tls", "off", "off, mitm, or cert (default off). mitm does not install the CA; gRPC clients often ignore the system store and need GRPC_DEFAULT_SSL_ROOTS_FILE_PATH or SSL_CERT_FILE")
@@ -171,7 +182,7 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	var expect expectFlags
 	fs.Var(&expect, "expect", "name=count checked on exit after SIGINT or SIGTERM; repeatable")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: wirecut proxy -listen host:port -protocol websocket|grpc [-upstream host:port] [-tls off|mitm|cert] [-rules file.yaml] [-proto file|dir] [-descriptor-set file] [-reflect] [-expect name=count]")
+		fmt.Fprintln(stderr, "usage: wirecut proxy -listen host:port -protocol websocket|grpc|mqtt [-upstream host:port] [-tls off|mitm|cert] [-rules file.yaml] [-proto file|dir] [-descriptor-set file] [-reflect] [-expect name=count]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -194,9 +205,13 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return ExitUsage
 	}
 	switch *protocol {
-	case "websocket", "grpc":
+	case "websocket", "grpc", "mqtt":
 	default:
 		fmt.Fprintf(stderr, "protocol %q is not supported\n", *protocol)
+		return ExitUsage
+	}
+	if *protocol == "mqtt" && strings.TrimSpace(*upstream) == "" {
+		fmt.Fprintln(stderr, "mqtt requires -upstream")
 		return ExitUsage
 	}
 	tlsCfg := tlsSettings{
@@ -289,7 +304,7 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return ExitUsage
 	}
 
-	started, counts, oversize, err := serveProxy(ctx, *protocol, proxyOpts{
+	started, counts, oversize, skippedQoS2, err := serveProxy(ctx, *protocol, proxyOpts{
 		listen:       strings.TrimSpace(*listen),
 		upstream:     strings.TrimSpace(*upstream),
 		upstreamPath: *upstreamPath,
@@ -315,7 +330,7 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}
 	}
 	if err != nil {
-		if errors.Is(err, ws.ErrBind) || errors.Is(err, grpcproxy.ErrBind) {
+		if errors.Is(err, ws.ErrBind) || errors.Is(err, grpcproxy.ErrBind) || errors.Is(err, mqtt.ErrBind) {
 			fmt.Fprintln(stderr, err.Error())
 			return ExitBind
 		}
@@ -326,7 +341,7 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintln(stderr, eerr.Error())
 		return ExitFailure
 	}
-	if *strict && oversize > 0 {
+	if *strict && (oversize > 0 || skippedQoS2 > 0) {
 		return ExitFailure
 	}
 	return ExitOK
@@ -353,8 +368,27 @@ type proxyOpts struct {
 	upstreamTLS  *tls.Config
 }
 
-func serveProxy(ctx context.Context, protocol string, o proxyOpts) (bool, []rules.Count, int64, error) {
+func serveProxy(ctx context.Context, protocol string, o proxyOpts) (bool, []rules.Count, int64, int64, error) {
 	switch protocol {
+	case "mqtt":
+		res, err := (&mqtt.Server{
+			Listen:          o.listen,
+			Upstream:        o.upstream,
+			MaxMessageBytes: o.maxMessage,
+			QueueSlots:      o.queueSlots,
+			MaxBufferBytes:  o.maxBuffer,
+			MaxStreams:      o.maxStreams,
+			InspectSlots:    o.inspectSlots,
+			Print:           o.print,
+			Grace:           o.grace,
+			Logger:          o.logger,
+			Stdout:          o.stdout,
+			Stderr:          o.stderr,
+			Engine:          o.engine,
+			TLS:             o.listenerTLS,
+			UpstreamTLS:     o.upstreamTLS,
+		}).Serve(ctx)
+		return res.Started, res.Counts, res.Oversize, res.SkippedQoS2, err
 	case "grpc":
 		res, err := (&grpcproxy.Server{
 			Listen:          o.listen,
@@ -375,7 +409,7 @@ func serveProxy(ctx context.Context, protocol string, o proxyOpts) (bool, []rule
 			TLS:             o.listenerTLS,
 			UpstreamTLS:     o.upstreamTLS,
 		}).Serve(ctx)
-		return res.Started, res.Counts, res.Oversize, err
+		return res.Started, res.Counts, res.Oversize, 0, err
 	default:
 		res, err := (&ws.Server{
 			Listen:          o.listen,
@@ -395,7 +429,7 @@ func serveProxy(ctx context.Context, protocol string, o proxyOpts) (bool, []rule
 			TLS:             o.listenerTLS,
 			UpstreamTLS:     o.upstreamTLS,
 		}).Serve(ctx)
-		return res.Started, res.Counts, res.Oversize, err
+		return res.Started, res.Counts, res.Oversize, 0, err
 	}
 }
 

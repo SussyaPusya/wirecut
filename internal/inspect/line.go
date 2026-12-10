@@ -39,6 +39,12 @@ func LineDecoded(streamID uint64, dir string, index uint64, route string, n int,
 	return line(streamID, dir, index, route, n, rule, action, preview, decodeError)
 }
 
+// LineMQTT is Line with the topic and qos of one PUBLISH.
+// topic and qos are appended so the shared prefix stays one record.
+func LineMQTT(streamID uint64, dir string, index uint64, route string, n int, rule, action string, preview []byte, topic string, qos byte) string {
+	return line(streamID, dir, index, route, n, rule, action, preview, "") + fmt.Sprintf(" topic=%s qos=%d", topic, qos)
+}
+
 func line(streamID uint64, dir string, index uint64, route string, n int, rule, action string, preview []byte, decodeError string) string {
 	if rule == "" {
 		rule = "-"

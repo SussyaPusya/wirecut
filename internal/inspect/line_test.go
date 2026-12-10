@@ -24,6 +24,16 @@ func TestLineDefaults(t *testing.T) {
 	}
 }
 
+func TestLineMQTT(t *testing.T) {
+	got := LineMQTT(1, "client_to_upstream", 3, "devices/lab/state", 16, "mqtt-third-504", "drop", []byte(`{"error":"504"}`), "devices/lab/state", 1)
+	if !strings.Contains(got, "topic=devices/lab/state") || !strings.Contains(got, "qos=1") || !strings.Contains(got, "action=drop") {
+		t.Fatalf("line = %s", got)
+	}
+	if strings.Contains(got, "\n") {
+		t.Fatal("mqtt line broke")
+	}
+}
+
 func TestLineDecodeError(t *testing.T) {
 	raw := bytes.Repeat([]byte{0xff}, 300)
 	preview := HexPreview(raw)
