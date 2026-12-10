@@ -1,44 +1,42 @@
 # wirecut
 
-Один бинарь на долгий поток. Клиент подключается к wirecut, wirecut держит соединение с живым upstream и по YAML-правилу меняет одно сообщение: задерживает, выбрасывает, подменяет или закрывает стрим. В одном процессе один протокол, флаг `-protocol`.
+wirecut is one binary for one long-lived stream. The client connects to wirecut. wirecut holds the connection to the upstream, and a YAML rule changes a message on that stream.
 
-WebSocket по HTTP/1.1, gRPC поверх HTTP/2, MQTT 3.1.1, MQTT 5 и MQTT поверх WebSocket. Это не общий HTTP-прокси. HTTP/3 нет. Replay записанных сессий нет.
+The protocol is `-protocol`. `websocket` is WebSocket on HTTP/1.1. `grpc` is gRPC on HTTP/2. `mqtt` is MQTT 3.1.1 and MQTT 5 on TCP. `mqtt-ws` is one MQTT packet inside one WebSocket binary message. Commands: `proxy`, `tui`, `check`, `ca`, `version`.
 
-## Сборка
+[Русский](README.ru.md)
 
-Нужен Go 1.25 (`go 1.25.0` в `go.mod`). Релизный бинарь без cgo, той же командой, что job `static` в [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
+## Examples
+
+Go 1.25 (`go 1.25.0` in `go.mod`). The `static` job in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) builds the release binary:
 
 ```
 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o wirecut ./cmd/wirecut
 ```
 
-`wirecut version` печатает `wirecut 0.0.0`.
+`wirecut version` prints `wirecut 0.0.0`.
 
-## proxy
-
-`-listen` и `-protocol` обязательны. `-listen` и `-upstream` — это `host:port`, без схемы. Порта по умолчанию нет, порт `0` в `-listen` можно.
-
-Пустой `-upstream` допустим у `websocket` и `grpc`. У `mqtt` и `mqtt-ws` без `-upstream` сразу код 2. Своего брокера в бинаре нет.
-
-После bind первая строка stdout:
+`-listen` and `-protocol` are required. `-listen` and `-upstream` are `host:port`, with no scheme. The port comes from the flag. Port `0` is allowed on `-listen`. After bind, the first stdout line is the address that opened. One run with port `0` printed:
 
 ```
-addr=127.0.0.1:54321
+addr=127.0.0.1:39275
 ```
 
-Это адрес, который открылся. Если в `-listen` стоял порт 0, клиент направляют сюда. До выхода на stdout больше ничего нет. Логи, `-print` и ошибки идут в stderr. `-print` по умолчанию `none`.
+Until shutdown, that is the only stdout line. Logs, `-print`, and errors go to stderr. `-print` defaults to `none`. On a terminal, logs are text. Otherwise they are json.
 
-Остановка — SIGINT или SIGTERM. Процесс ждёт `-grace` (по умолчанию `5s`) и дописывает по строке на правило, в порядке файла:
+An empty `-upstream` is valid for `websocket` and `grpc`. `mqtt` and `mqtt-ws` exit 2 without `-upstream` (`mqtt requires -upstream`). MQTT dials the broker at `-upstream`.
+
+SIGINT or SIGTERM stops the process. Shutdown waits up to `-grace` (default `5s`) for open streams, then writes one stdout line per rule, in file order:
 
 ```
 rule=ws-third-504 fires=1
 ```
 
-`-expect` повторяется: `-expect имя=число`. Сверка при выходе. Имени нет среди загруженных правил — код 2, до bind. Ноль срабатываний при ожидании 1 — код 1. Процесс сам сценарий не заканчивает, его останавливают сигналом.
+`-expect` repeats: `-expect name=count`. The comparison runs at exit. A name that was not loaded exits 2, before bind. A count that differs exits 1. The process keeps running until a signal stops it.
 
 ### WebSocket
 
-Upstream — локальный WebSocket-сервер. В примере он на `127.0.0.1:9000`. Правило [`testdata/rules/ws-third-504.yaml`](testdata/rules/ws-third-504.yaml) смотрит путь `/feed`, направление `upstream_to_client`, индекс 3: пауза `2s` и close `1011` с reason `504`. Сообщения 1 и 2 доходят до клиента, третье не пересылается.
+The upstream in this example is a WebSocket server already listening on `127.0.0.1:9000`. [`testdata/rules/ws-third-504.yaml`](testdata/rules/ws-third-504.yaml) matches path `/feed`, direction `upstream_to_client`, index 3: delay `2s`, then close `1011` with reason `504`. Messages 1 and 2 reach the client.
 
 ```
 wirecut proxy \
@@ -50,11 +48,11 @@ wirecut proxy \
   -expect ws-third-504=1
 ```
 
-Клиент открывает `ws://` на адрес из `addr=` и путь `/feed`. Тот же путь уходит на upstream, пока не задан `-upstream-path`.
+The client opens `ws://` at the `addr=` line and path `/feed`. That path is what the upstream dial uses, until `-upstream-path` replaces it. When `-upstream-path` has no query, the client query is kept.
 
 ### gRPC
 
-Upstream — локальный gRPC-сервер на `127.0.0.1:9000`, HTTP/2 без TLS. `-upstream-tls` по умолчанию выключен. Правило [`testdata/rules/grpc-third-504.yaml`](testdata/rules/grpc-third-504.yaml): `demo.v1.Events` / `Watch`, третье сообщение `upstream_to_client`, затем трейлеры `UNAVAILABLE` и `grpc-message` `504`. Сервис описан в [`testdata/proto/events.proto`](testdata/proto/events.proto). Правило срабатывает и без схемы. `-proto` нужен, чтобы `-print=messages` показывал protojson.
+The upstream in this example is a gRPC server on `127.0.0.1:9000`, HTTP/2 without TLS. `-upstream-tls` defaults to off. [`testdata/rules/grpc-third-504.yaml`](testdata/rules/grpc-third-504.yaml) matches `demo.v1.Events` / `Watch`, the third `upstream_to_client` message, then trailers `UNAVAILABLE` and `grpc-message` `504`. The service is [`testdata/proto/events.proto`](testdata/proto/events.proto). The rule matches with no schema loaded. `-proto` is what makes `-print=messages` print protojson.
 
 ```
 wirecut proxy \
@@ -67,9 +65,9 @@ wirecut proxy \
 
 ### MQTT
 
-Клиент подключается к wirecut, wirecut открывает второе TCP-соединение к брокеру. Флаг `-protocol mqtt` покрывает MQTT 3.1.1 и MQTT 5, отдельного флага версии нет. Правило [`testdata/rules/mqtt-third-504.yaml`](testdata/rules/mqtt-third-504.yaml) ловит третий PUBLISH темы `devices/+/state` от клиента к брокеру: drop и inject QoS 0 в `devices/err` с телом `{"error":"504"}`.
+The client connects to wirecut. wirecut opens a second TCP connection to the broker. `-protocol mqtt` covers MQTT 3.1.1 and MQTT 5. There is no separate version flag. [`testdata/rules/mqtt-third-504.yaml`](testdata/rules/mqtt-third-504.yaml) matches the third PUBLISH of topic `devices/+/state` from client to broker: delay `2s`, drop, and inject QoS 0 on `devices/err` with body `{"error":"504"}`.
 
-`127.0.0.1:1883` ниже — адрес брокера, который уже слушает у вас локально.
+`127.0.0.1:1883` below is a broker that is already listening.
 
 ```
 wirecut proxy \
@@ -80,13 +78,13 @@ wirecut proxy \
   -expect mqtt-third-504=1
 ```
 
-### MQTT поверх WebSocket
+### MQTT over WebSocket
 
-`-protocol mqtt-ws`. Снаружи WebSocket, в одном бинарном сообщении один пакет MQTT. `-upstream` — `host:port` WebSocket-входа брокера. Путь клиента пересылается. Тесты ходят на `/mqtt`.
+`-protocol mqtt-ws`. WebSocket is the transport. One binary message carries one MQTT packet. `-upstream` is the broker's WebSocket `host:port`. The client path is forwarded the same way as WebSocket, including `-upstream-path`. The tests dial `/mqtt`.
 
-В `testdata/rules` файла для этого протокола нет. В правиле `match.protocol` равен `mqtt-ws`. [`testdata/rules/mqtt-third-504.yaml`](testdata/rules/mqtt-third-504.yaml) написан для `-protocol mqtt`.
+`testdata/rules` has no file for this protocol. `match.protocol` is `mqtt-ws`. [`testdata/rules/mqtt-third-504.yaml`](testdata/rules/mqtt-third-504.yaml) is the `-protocol mqtt` rule.
 
-Сохраните рядом, например как `mqtt-ws.yaml`:
+Save the following as `mqtt-ws.yaml`. `wirecut check -rules mqtt-ws.yaml` exits 0.
 
 ```yaml
 version: 1
@@ -100,6 +98,8 @@ rules:
     drop: true
 ```
 
+`127.0.0.1:9001` below is the WebSocket port of a broker that is already listening.
+
 ```
 wirecut proxy \
   -listen 127.0.0.1:0 \
@@ -109,66 +109,71 @@ wirecut proxy \
   -expect mqttws-third-drop=1
 ```
 
-`127.0.0.1:9001` — WebSocket-порт того же локального брокера.
+### check
 
-## Коды выхода
-
-| Код | Когда |
-| --- | --- |
-| 0 | Пришли SIGINT или SIGTERM, прошёл `-grace`, каждый `-expect` сошёлся, при `-strict` (по умолчанию включён) счётчики oversize и skipped_qos2 нулевые |
-| 1 | `-expect` не сошёлся, strict-счётчик ненулевой, повторный сигнал, перехваченная паника |
-| 2 | Флаги, YAML, cleartext не на loopback, ошибка TLS, MQTT без `-upstream`, `tui` без терминала |
-| 3 | `bind` не удался |
-
-## check
-
-`check` только читает YAML и выходит. Порт не слушает. Успех — код 0 и пустой stdout.
+`check` reads the YAML and exits. It opens no port. Success is exit 0 and empty stdout.
 
 ```
 wirecut check -rules testdata/rules/ws-third-504.yaml
 ```
 
-Повторите `-rules`, чтобы склеить файлы в порядке флагов. В файле `version: 1`. Неизвестный ключ — код 2. Файлы, которые команда отвергает, лежат в [`testdata/rules/invalid/`](testdata/rules/invalid/).
+Repeat `-rules` to concatenate files in flag order. Each file has `version: 1`. An unknown key exits 2. Files the command rejects are in [`testdata/rules/invalid/`](testdata/rules/invalid/).
 
-## tui
+### tui
 
-Те же флаги, что у `proxy`. Stdout должен быть терминалом. Без TTY код 2 и строка `tui requires a terminal`. `proxy` терминал не требует.
+`tui` takes the same flags as `proxy`. Stdout must be a terminal. Without a TTY the process exits 2 and prints `tui requires a terminal`. `proxy` runs with stdout redirected.
 
-На экране список стримов и сообщения выбранного. `j`/`k` или стрелки, Enter выбирает, `q` выходит так же, как SIGTERM. С клавиатуры payload не меняется.
+The screen lists streams and the messages of the selected stream. `j`/`k` or the arrow keys move. Enter or right selects a stream. Left or esc returns to the list. `q` or ctrl+c stops the process the same way SIGTERM does. Keys do not change a payload.
 
-## ca
+### ca
 
 ```
 wirecut ca init [-home dir]
 wirecut ca path [-home dir]
 ```
 
-`init` создаёт `ca.pem` и `ca.key`, если их ещё нет. Ключ с правами `0600`. Каталог — `-home`, иначе `WIRECUT_HOME`, иначе `~/.wirecut`. stdout пустой. В stderr путь к `ca.pem` и строка про `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH` и `SSL_CERT_FILE`. В системное хранилище CA не ставится.
+`init` creates `ca.pem` and `ca.key` when they are absent. The key mode is `0600`. The directory is `-home`, otherwise `WIRECUT_HOME`, otherwise `~/.wirecut`. stdout stays empty. stderr prints the `ca.pem` path and tells the operator to set `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH` and `SSL_CERT_FILE` to that PEM. The CA is left for the client to trust. wirecut does not install it into the system store.
 
-`path` печатает путь к `ca.pem` в stdout и больше ничего.
+`path` prints the `ca.pem` path on stdout and nothing else.
 
-`proxy -tls=mitm` создаёт те же `ca.pem` и `ca.key`, если их ещё нет. По умолчанию `-tls=off`.
+`proxy -tls=mitm` creates the same two files when they are absent. The default is `-tls=off`.
 
-## Форк
+## Architecture
 
-Форкните [github.com/SussyaPusya/wirecut](https://github.com/SussyaPusya/wirecut) и ведите ветку от `main`. Один срез — один pull request: одно поведение, которое можно проверить отдельно. Не присылайте общий HTTP MITM, HTTP/3 и replay сессий.
-
-## Тесты
+wirecut sits between the client and the upstream. The first match in the rules file is what changes a message.
 
 ```
-CGO_ENABLED=0 go test -count=1 -timeout 180s ./...
+                              rules.yaml
+                          first matching rule
+                        delay   drop   rewrite
+                      duplicate   close   inject
+                           gRPC: grpc_status
+                                   |
+                                   v
++--------+                    +---------+                    +----------+
+| client |  <-------------->  | wirecut |  <-------------->  | upstream |
++--------+                    +---------+                    +----------+
+                              websocket | grpc
+                              mqtt | mqtt-ws
+
+                              stdout  addr=  rule=
+                              stderr  logs, -print
+                              tui     inspector ring
 ```
 
-Гонки — команда из [`.github/workflows/ci.yml`](.github/workflows/ci.yml). В job стоит `CGO_ENABLED=1`: детектор гонок линкуется через cgo. Релизный бинарь по-прежнему `CGO_ENABLED=0`.
+## Exit codes
 
-```
-CGO_ENABLED=1 go test -race -count=1 -timeout 180s ./...
-```
+| Code | When |
+| --- | --- |
+| 0 | SIGINT or SIGTERM handled, shutdown finished within `-grace`, every `-expect` matched, and with `-strict` (default on) the oversize and skipped_qos2 counters are zero |
+| 1 | an `-expect` missed, a strict counter is non-zero, a second signal forced the exit, or a panic was recovered |
+| 2 | flags, YAML, cleartext listen off loopback, TLS configuration, MQTT without `-upstream`, or `tui` without a terminal |
+| 3 | bind failed |
 
-`-count=1` отключает кэш тестов. Таймаут пакета — 180 секунд.
+## Contributing
 
-В правилах `version: 1`. Стабильный контракт — CLI. Публичного Go API нет: каталога `pkg/` нет, тесты этого модуля импортируют `internal/`.
+[CONTRIBUTING.md](CONTRIBUTING.md)
 
-## Лицензия
+## License
 
-Apache-2.0. Текст в [LICENSE](LICENSE).
+Apache-2.0. The text is [LICENSE](LICENSE).
