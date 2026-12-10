@@ -46,15 +46,18 @@ type Server struct {
 	MaxBufferBytes  int64
 	MaxStreams      int
 	InspectSlots    int
-	Print           bool
-	Grace           time.Duration
-	Logger          *slog.Logger
-	Stdout          io.Writer
-	Stderr          io.Writer
-	Engine          *rules.Engine
-	Clock           clock.Clock
-	TLS             *tls.Config
-	UpstreamTLS     *tls.Config
+	// Inspect is the preview ring. Nil means Serve allocates one from InspectSlots.
+	// The relay writes the ring and never waits for a reader.
+	Inspect     *proxy.Ring
+	Print       bool
+	Grace       time.Duration
+	Logger      *slog.Logger
+	Stdout      io.Writer
+	Stderr      io.Writer
+	Engine      *rules.Engine
+	Clock       clock.Clock
+	TLS         *tls.Config
+	UpstreamTLS *tls.Config
 
 	log            *slog.Logger
 	upstreamClient *http.Client
@@ -122,7 +125,11 @@ func (s *Server) normalize() error {
 	}
 	s.log = s.Logger
 	s.budget = proxy.NewBudget(s.MaxBufferBytes)
-	s.ring = proxy.NewRing(s.InspectSlots)
+	if s.Inspect != nil {
+		s.ring = s.Inspect
+	} else {
+		s.ring = proxy.NewRing(s.InspectSlots)
+	}
 	s.gate.max = s.MaxStreams
 	if s.UpstreamTLS != nil && s.Upstream != "" {
 		cfg := s.UpstreamTLS.Clone()

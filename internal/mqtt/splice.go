@@ -50,15 +50,18 @@ type Server struct {
 	MaxBufferBytes  int64
 	MaxStreams      int
 	InspectSlots    int
-	Print           bool
-	Grace           time.Duration
-	Logger          *slog.Logger
-	Stdout          io.Writer
-	Stderr          io.Writer
-	Engine          *rules.Engine
-	Clock           clock.Clock
-	TLS             *tls.Config
-	UpstreamTLS     *tls.Config
+	// Inspect is the preview ring. Nil means Serve allocates one from InspectSlots.
+	// The splice writes the ring and never waits for a reader.
+	Inspect     *proxy.Ring
+	Print       bool
+	Grace       time.Duration
+	Logger      *slog.Logger
+	Stdout      io.Writer
+	Stderr      io.Writer
+	Engine      *rules.Engine
+	Clock       clock.Clock
+	TLS         *tls.Config
+	UpstreamTLS *tls.Config
 
 	log      *slog.Logger
 	budget   *proxy.Budget
@@ -130,7 +133,11 @@ func (s *Server) normalize() error {
 	}
 	s.log = s.Logger
 	s.budget = proxy.NewBudget(s.MaxBufferBytes)
-	s.ring = proxy.NewRing(s.InspectSlots)
+	if s.Inspect != nil {
+		s.ring = s.Inspect
+	} else {
+		s.ring = proxy.NewRing(s.InspectSlots)
+	}
 	s.gate.max = s.MaxStreams
 	s.conns = map[net.Conn]struct{}{}
 	return nil
@@ -291,6 +298,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		return
 	}
 
+	s.ring.Open(id, "mqtt", "")
 	sess := &session{
 		srv:    s,
 		id:     id,
@@ -337,22 +345,28 @@ func (s *Server) closeTracked() {
 }
 
 func (s *Server) observe(msg proxy.Message, rule, action, topic string, qos byte) {
+	preview, decodeError := inspect.BodyPreview(msg.Payload)
 	if s.ring != nil {
 		s.ring.Add(proxy.Entry{
-			StreamID: msg.StreamID,
-			Dir:      msg.Dir,
-			Index:    msg.Index,
-			Route:    msg.Route,
-			Bytes:    len(msg.Payload),
-			Rule:     rule,
-			Action:   action,
-			Preview:  msg.Payload,
+			StreamID:    msg.StreamID,
+			Protocol:    "mqtt",
+			Dir:         msg.Dir,
+			Index:       msg.Index,
+			Route:       msg.Route,
+			Topic:       topic,
+			QoS:         qos,
+			HasQoS:      true,
+			Bytes:       len(msg.Payload),
+			Rule:        rule,
+			Action:      action,
+			Preview:     preview,
+			DecodeError: decodeError,
 		})
 	}
 	if !s.Print || s.Stderr == nil {
 		return
 	}
-	line := inspect.LineMQTT(msg.StreamID, msg.Dir.String(), msg.Index, msg.Route, len(msg.Payload), rule, action, msg.Payload, topic, qos)
+	line := inspect.LineMQTT(msg.StreamID, msg.Dir.String(), msg.Index, msg.Route, len(msg.Payload), rule, action, preview, topic, qos, "mqtt", decodeError)
 	s.outMu.Lock()
 	fmt.Fprintln(s.Stderr, line)
 	s.outMu.Unlock()

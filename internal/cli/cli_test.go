@@ -36,7 +36,7 @@ func TestUsage(t *testing.T) {
 		args []string
 	}{
 		{name: "no command", args: nil},
-		{name: "unknown", args: []string{"tui"}},
+		{name: "unknown", args: []string{"nope"}},
 		{name: "proxy missing listen", args: []string{"proxy", "-protocol", "websocket"}},
 		{name: "proxy missing protocol", args: []string{"proxy", "-listen", "127.0.0.1:0"}},
 		{name: "mqtt without upstream", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "mqtt"}},
@@ -62,6 +62,16 @@ func TestUsage(t *testing.T) {
 				t.Fatalf("stdout = %q", out.String())
 			}
 		})
+	}
+}
+
+func TestTUIRequiresTerminal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var out, errBuf bytes.Buffer
+	code := Execute(ctx, []string{"tui", "-listen", "127.0.0.1:0", "-protocol", "websocket"}, &out, &errBuf)
+	if code != ExitUsage || out.Len() != 0 || !strings.Contains(errBuf.String(), "tui requires a terminal") {
+		t.Fatalf("code = %d stdout=%q stderr=%s", code, out.String(), errBuf.String())
 	}
 }
 
