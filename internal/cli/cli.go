@@ -1,5 +1,5 @@
 // Package cli parses the wirecut command line.
-// gRPC, MQTT, TLS interception, and the TUI are not in this slice.
+// gRPC listens with HTTP/2 cleartext (h2c). MQTT, TLS interception, and the TUI are not in this slice.
 package cli
 
 import (
@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SussyaPusya/wirecut/internal/grpcproxy"
 	"github.com/SussyaPusya/wirecut/internal/proxy"
 	"github.com/SussyaPusya/wirecut/internal/rules"
 	"github.com/SussyaPusya/wirecut/internal/ws"
@@ -89,13 +90,13 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	fs := flag.NewFlagSet("proxy", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	listen := fs.String("listen", "", "listen address host:port (required; no default)")
-	upstream := fs.String("upstream", "", "upstream host:port; empty accepts and drops client data")
-	protocol := fs.String("protocol", "", "protocol (required): websocket")
+	upstream := fs.String("upstream", "", "upstream host:port; empty is stub mode for websocket and grpc")
+	protocol := fs.String("protocol", "", "protocol (required): websocket or grpc")
 	upstreamPath := fs.String("upstream-path", "", "replace the WebSocket path; client query is kept when this has no query")
 	maxMessage := fs.Int64("max-message-bytes", proxy.DefaultMaxMessageBytes, "maximum assembled message size")
 	queueSlots := fs.Int("queue-slots", proxy.DefaultQueueSlots, "queue slots per direction")
 	maxBuffer := fs.Int64("max-buffer-bytes", proxy.DefaultMaxBufferBytes, "global accounted payload buffer")
-	maxStreams := fs.Int("max-streams", proxy.DefaultMaxStreams, "maximum open WebSocket streams")
+	maxStreams := fs.Int("max-streams", proxy.DefaultMaxStreams, "maximum open streams (WebSocket connections or gRPC RPCs)")
 	inspectSlots := fs.Int("inspect-slots", proxy.DefaultInspectSlots, "inspector ring slots")
 	printMode := fs.String("print", "none", "none or messages")
 	logFormat := fs.String("log-format", "", "text or json; default is text on a terminal, otherwise json")
@@ -108,7 +109,7 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	var expect expectFlags
 	fs.Var(&expect, "expect", "name=count checked on exit after SIGINT or SIGTERM; repeatable")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: wirecut proxy -listen host:port -protocol websocket [-upstream host:port] [-rules file.yaml] [-expect name=count]")
+		fmt.Fprintln(stderr, "usage: wirecut proxy -listen host:port -protocol websocket|grpc [-upstream host:port] [-rules file.yaml] [-expect name=count]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -130,7 +131,9 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintln(stderr, "protocol is required")
 		return ExitUsage
 	}
-	if *protocol != "websocket" {
+	switch *protocol {
+	case "websocket", "grpc":
+	default:
 		fmt.Fprintf(stderr, "protocol %q is not supported\n", *protocol)
 		return ExitUsage
 	}
@@ -193,30 +196,29 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	logger := slog.New(handler)
 
-	srv := &ws.Server{
-		Listen:          strings.TrimSpace(*listen),
-		Upstream:        strings.TrimSpace(*upstream),
-		UpstreamPath:    *upstreamPath,
-		MaxMessageBytes: *maxMessage,
-		QueueSlots:      *queueSlots,
-		MaxBufferBytes:  *maxBuffer,
-		MaxStreams:      *maxStreams,
-		InspectSlots:    *inspectSlots,
-		Print:           *printMode == "messages",
-		Grace:           *grace,
-		Logger:          logger,
-		Stdout:          stdout,
-		Stderr:          stderr,
-		Engine:          eng,
-	}
-	res, err := srv.Serve(ctx)
-	if res.Started {
-		if werr := writeCounts(stdout, res.Counts); werr != nil && err == nil {
+	started, counts, oversize, err := serveProxy(ctx, *protocol, proxyOpts{
+		listen:       strings.TrimSpace(*listen),
+		upstream:     strings.TrimSpace(*upstream),
+		upstreamPath: *upstreamPath,
+		maxMessage:   *maxMessage,
+		queueSlots:   *queueSlots,
+		maxBuffer:    *maxBuffer,
+		maxStreams:   *maxStreams,
+		inspectSlots: *inspectSlots,
+		print:        *printMode == "messages",
+		grace:        *grace,
+		logger:       logger,
+		stdout:       stdout,
+		stderr:       stderr,
+		engine:       eng,
+	})
+	if started {
+		if werr := writeCounts(stdout, counts); werr != nil && err == nil {
 			err = werr
 		}
 	}
 	if err != nil {
-		if errors.Is(err, ws.ErrBind) {
+		if errors.Is(err, ws.ErrBind) || errors.Is(err, grpcproxy.ErrBind) {
 			fmt.Fprintln(stderr, err.Error())
 			return ExitBind
 		}
@@ -227,10 +229,67 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintln(stderr, eerr.Error())
 		return ExitFailure
 	}
-	if *strict && res.Oversize > 0 {
+	if *strict && oversize > 0 {
 		return ExitFailure
 	}
 	return ExitOK
+}
+
+type proxyOpts struct {
+	listen       string
+	upstream     string
+	upstreamPath string
+	maxMessage   int64
+	queueSlots   int
+	maxBuffer    int64
+	maxStreams   int
+	inspectSlots int
+	print        bool
+	grace        time.Duration
+	logger       *slog.Logger
+	stdout       io.Writer
+	stderr       io.Writer
+	engine       *rules.Engine
+}
+
+func serveProxy(ctx context.Context, protocol string, o proxyOpts) (bool, []rules.Count, int64, error) {
+	switch protocol {
+	case "grpc":
+		res, err := (&grpcproxy.Server{
+			Listen:          o.listen,
+			Upstream:        o.upstream,
+			MaxMessageBytes: o.maxMessage,
+			QueueSlots:      o.queueSlots,
+			MaxBufferBytes:  o.maxBuffer,
+			MaxStreams:      o.maxStreams,
+			InspectSlots:    o.inspectSlots,
+			Print:           o.print,
+			Grace:           o.grace,
+			Logger:          o.logger,
+			Stdout:          o.stdout,
+			Stderr:          o.stderr,
+			Engine:          o.engine,
+		}).Serve(ctx)
+		return res.Started, res.Counts, res.Oversize, err
+	default:
+		res, err := (&ws.Server{
+			Listen:          o.listen,
+			Upstream:        o.upstream,
+			UpstreamPath:    o.upstreamPath,
+			MaxMessageBytes: o.maxMessage,
+			QueueSlots:      o.queueSlots,
+			MaxBufferBytes:  o.maxBuffer,
+			MaxStreams:      o.maxStreams,
+			InspectSlots:    o.inspectSlots,
+			Print:           o.print,
+			Grace:           o.grace,
+			Logger:          o.logger,
+			Stdout:          o.stdout,
+			Stderr:          o.stderr,
+			Engine:          o.engine,
+		}).Serve(ctx)
+		return res.Started, res.Counts, res.Oversize, err
+	}
 }
 
 func writeCounts(w io.Writer, counts []rules.Count) error {

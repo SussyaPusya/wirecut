@@ -1,14 +1,22 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 func TestVersion(t *testing.T) {
@@ -31,7 +39,7 @@ func TestUsage(t *testing.T) {
 		{name: "unknown", args: []string{"tui"}},
 		{name: "proxy missing listen", args: []string{"proxy", "-protocol", "websocket"}},
 		{name: "proxy missing protocol", args: []string{"proxy", "-listen", "127.0.0.1:0"}},
-		{name: "grpc not in this slice", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "grpc"}},
+		{name: "mqtt not in this slice", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "mqtt"}},
 		{name: "tls not in this slice", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-tls", "mitm"}},
 		{name: "bad print", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-print", "yaml"}},
 		{name: "public cleartext", args: []string{"proxy", "-listen", "0.0.0.0:0", "-protocol", "websocket"}},
@@ -119,5 +127,47 @@ func TestProxyRulesBeforeBind(t *testing.T) {
 	code = Execute(ctx, []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-expect", "missing=1"}, &out, &errBuf)
 	if code != ExitUsage || out.Len() != 0 || !strings.Contains(errBuf.String(), "unknown rule missing") {
 		t.Fatalf("code = %d, stdout = %q, stderr = %s", code, out.String(), errBuf.String())
+	}
+}
+
+func TestGRPCProxyStub(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	var stdout, stderr bytes.Buffer
+	codeCh := make(chan int, 1)
+	go func() {
+		codeCh <- Execute(ctx, []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "grpc", "-grace", "1s"}, pw, &stderr)
+		_ = pw.Close()
+	}()
+	line, err := bufio.NewReader(pr).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "addr=") {
+		cancel()
+		t.Fatalf("addr = %q err=%v stderr=%s", line, err, stderr.String())
+	}
+	addr := strings.TrimSpace(strings.TrimPrefix(line, "addr="))
+	conn, err := grpc.NewClient("passthrough:///"+addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDisableServiceConfig(),
+	)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	callCtx, callCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer callCancel()
+	invokeErr := conn.Invoke(callCtx, "/demo.v1.Events/Get", wrapperspb.String("x"), &wrapperspb.StringValue{})
+	st, _ := status.FromError(invokeErr)
+	if st.Code() != codes.Unimplemented {
+		t.Fatalf("status = %v", invokeErr)
+	}
+	cancel()
+	select {
+	case code := <-codeCh:
+		if code != 0 {
+			t.Fatalf("exit = %d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("proxy did not exit")
 	}
 }
