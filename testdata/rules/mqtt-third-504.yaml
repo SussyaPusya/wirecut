@@ -1,0 +1,15 @@
+version: 1
+rules:
+  - name: mqtt-third-504
+    match:
+      protocol: mqtt
+      topic: devices/+/state
+      direction: client_to_upstream
+      index: 3
+    delay: 2s
+    drop: true
+    inject:
+      direction: upstream_to_client
+      topic: devices/err
+      qos: 0
+      body: '{"error":"504"}'

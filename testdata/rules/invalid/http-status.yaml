@@ -1,0 +1,8 @@
+version: 1
+rules:
+  - name: bad-status
+    match:
+      protocol: grpc
+      direction: upstream_to_client
+      index: 3
+    http_status: 504

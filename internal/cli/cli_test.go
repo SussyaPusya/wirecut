@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -66,5 +68,56 @@ func TestBindFailure(t *testing.T) {
 	}
 	if !strings.Contains(errBuf.String(), "bind") {
 		t.Fatalf("stderr = %s", errBuf.String())
+	}
+}
+
+func TestCheck(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	code := Execute(context.Background(), []string{"check"}, &out, &errBuf)
+	if code != ExitUsage || out.Len() != 0 {
+		t.Fatalf("code = %d, stdout = %q, stderr = %s", code, out.String(), errBuf.String())
+	}
+
+	canonical := filepath.Join("..", "..", "testdata", "rules", "ws-third-504.yaml")
+	out.Reset()
+	errBuf.Reset()
+	code = Execute(context.Background(), []string{"check", "-rules", canonical}, &out, &errBuf)
+	if code != ExitOK || out.Len() != 0 {
+		t.Fatalf("code = %d, stdout = %q, stderr = %s", code, out.String(), errBuf.String())
+	}
+
+	dir := filepath.Join("..", "..", "testdata", "rules", "invalid")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		out.Reset()
+		errBuf.Reset()
+		code = Execute(context.Background(), []string{"check", "-rules", filepath.Join(dir, entry.Name())}, &out, &errBuf)
+		if code != ExitUsage || out.Len() != 0 || errBuf.Len() == 0 {
+			t.Fatalf("%s: code = %d, stdout = %q, stderr = %s", entry.Name(), code, out.String(), errBuf.String())
+		}
+		if entry.Name() == "http-status.yaml" && !strings.Contains(errBuf.String(), "для индекса 3 используйте grpc_status, канон UNAVAILABLE и message \"504\"") {
+			t.Fatalf("stderr = %s", errBuf.String())
+		}
+	}
+}
+
+func TestProxyRulesBeforeBind(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var out, errBuf bytes.Buffer
+	bad := filepath.Join("..", "..", "testdata", "rules", "invalid", "unknown.yaml")
+	code := Execute(ctx, []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-rules", bad}, &out, &errBuf)
+	if code != ExitUsage || out.Len() != 0 {
+		t.Fatalf("code = %d, stdout = %q, stderr = %s", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = Execute(ctx, []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-expect", "missing=1"}, &out, &errBuf)
+	if code != ExitUsage || out.Len() != 0 || !strings.Contains(errBuf.String(), "unknown rule missing") {
+		t.Fatalf("code = %d, stdout = %q, stderr = %s", code, out.String(), errBuf.String())
 	}
 }

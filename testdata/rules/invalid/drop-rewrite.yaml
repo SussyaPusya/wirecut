@@ -1,0 +1,9 @@
+version: 1
+rules:
+  - name: both
+    match:
+      protocol: websocket
+      direction: client_to_upstream
+    drop: true
+    rewrite:
+      body: "no"

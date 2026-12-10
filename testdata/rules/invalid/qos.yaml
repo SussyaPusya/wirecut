@@ -1,0 +1,9 @@
+version: 1
+rules:
+  - name: qos2
+    match:
+      protocol: mqtt
+      topic: a/b
+      direction: client_to_upstream
+      qos: 2
+    drop: true
