@@ -26,6 +26,7 @@ var errStop = errors.New("stop direction")
 // A nil upstream is stub mode: an unmatched client message is dropped, and only
 // inject or close can answer.
 func relay(ctx context.Context, client, upstream *websocket.Conn, srv *Server, id uint64, route string) {
+	srv.ring.Open(id, "websocket", route)
 	if client != nil {
 		client.SetReadLimit(srv.MaxMessageBytes)
 	}
@@ -419,22 +420,25 @@ func closeFrom(err error) (int, string) {
 }
 
 func (s *Server) observe(msg proxy.Message, rule, action string) {
+	preview, decodeError := inspect.BodyPreview(msg.Payload)
 	if s.ring != nil {
 		s.ring.Add(proxy.Entry{
-			StreamID: msg.StreamID,
-			Dir:      msg.Dir,
-			Index:    msg.Index,
-			Route:    msg.Route,
-			Bytes:    len(msg.Payload),
-			Rule:     rule,
-			Action:   action,
-			Preview:  msg.Payload,
+			StreamID:    msg.StreamID,
+			Protocol:    "websocket",
+			Dir:         msg.Dir,
+			Index:       msg.Index,
+			Route:       msg.Route,
+			Bytes:       len(msg.Payload),
+			Rule:        rule,
+			Action:      action,
+			Preview:     preview,
+			DecodeError: decodeError,
 		})
 	}
 	if !s.Print || s.Stderr == nil {
 		return
 	}
-	line := inspect.Line(msg.StreamID, msg.Dir.String(), msg.Index, msg.Route, len(msg.Payload), rule, action, msg.Payload)
+	line := inspect.LineDecoded(msg.StreamID, msg.Dir.String(), msg.Index, msg.Route, len(msg.Payload), rule, action, preview, decodeError, "websocket")
 	s.outMu.Lock()
 	fmt.Fprintln(s.Stderr, line)
 	s.outMu.Unlock()

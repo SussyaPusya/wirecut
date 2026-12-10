@@ -1,8 +1,12 @@
-// Package mqtt splices one MQTT 3.1.1 client to an external broker.
-// The client connects to wirecut. Wirecut opens a second TCP connection and
+// Package mqtt splices one MQTT 3.1.1 or MQTT 5 client to an external broker.
+// The client connects to wirecut. Wirecut opens a second connection and
 // writes packets it does not change as the original bytes.
+// TCP is -protocol=mqtt. WebSocket is -protocol=mqtt-ws: each binary message
+// is one MQTT control packet, then this same codec and these same rules.
+// A text frame or a message over the size limit closes that connection.
 // There is no embedded broker. QoS 2 is forwarded only.
 // PINGREQ and QoS acknowledgements do not wait behind a delayed PUBLISH.
+// close sends DISCONNECT, with a reason code on MQTT 5, to the broker first.
 package mqtt
 
 import (
@@ -37,9 +41,10 @@ type Result struct {
 	Started     bool
 }
 
-// Server is the MQTT 3.1.1 inline splice.
-// TLS terminates the listener when set. UpstreamTLS dials the broker with TLS.
-// Nil on either side is plaintext. This slice's tests stay on plaintext.
+// Server is the MQTT 3.1.1 and MQTT 5 inline splice.
+// TLS terminates the listener when set. UpstreamTLS dials the broker with TLS,
+// including a device certificate when the operator passed one.
+// Nil on either side is plaintext.
 type Server struct {
 	Listen          string
 	Upstream        string
@@ -48,15 +53,25 @@ type Server struct {
 	MaxBufferBytes  int64
 	MaxStreams      int
 	InspectSlots    int
-	Print           bool
-	Grace           time.Duration
-	Logger          *slog.Logger
-	Stdout          io.Writer
-	Stderr          io.Writer
-	Engine          *rules.Engine
-	Clock           clock.Clock
-	TLS             *tls.Config
-	UpstreamTLS     *tls.Config
+	// Inspect is the preview ring. Nil means Serve allocates one from InspectSlots.
+	// The splice writes the ring and never waits for a reader.
+	Inspect     *proxy.Ring
+	Print       bool
+	Grace       time.Duration
+	Logger      *slog.Logger
+	Stdout      io.Writer
+	Stderr      io.Writer
+	Engine      *rules.Engine
+	Clock       clock.Clock
+	TLS         *tls.Config
+	UpstreamTLS *tls.Config
+	// WebSocket carries each MQTT packet in one binary WebSocket message.
+	// The listener and the upstream are both WebSocket. Text frames and
+	// messages over MaxMessageBytes close the connection.
+	WebSocket bool
+	// UpstreamPath replaces the WebSocket path. The client query is kept
+	// when this value has no query. Empty keeps the client path.
+	UpstreamPath string
 
 	log      *slog.Logger
 	budget   *proxy.Budget
@@ -128,7 +143,11 @@ func (s *Server) normalize() error {
 	}
 	s.log = s.Logger
 	s.budget = proxy.NewBudget(s.MaxBufferBytes)
-	s.ring = proxy.NewRing(s.InspectSlots)
+	if s.Inspect != nil {
+		s.ring = s.Inspect
+	} else {
+		s.ring = proxy.NewRing(s.InspectSlots)
+	}
 	s.gate.max = s.MaxStreams
 	s.conns = map[net.Conn]struct{}{}
 	return nil
@@ -141,13 +160,28 @@ func (s *Server) clock() clock.Clock {
 	return clock.Real{}
 }
 
+func (s *Server) protocolName() string {
+	if s.WebSocket {
+		return "mqtt-ws"
+	}
+	return "mqtt"
+}
+
 // Serve listens, writes addr=<ip:port> as the first stdout line, and splices
 // until ctx is cancelled. Shutdown waits at most Grace for open connections.
 // -upstream is required. A missing broker address is an error before bind.
-func (s *Server) Serve(ctx context.Context) (res Result, err error) {
-	if err = s.normalize(); err != nil {
+// WebSocket uses the WebSocket listener and then this same splice.
+func (s *Server) Serve(ctx context.Context) (Result, error) {
+	if err := s.normalize(); err != nil {
 		return Result{}, err
 	}
+	if s.WebSocket {
+		return s.serveWebSocket(ctx)
+	}
+	return s.serveTCP(ctx)
+}
+
+func (s *Server) serveTCP(ctx context.Context) (res Result, err error) {
 	ln, listenErr := net.Listen("tcp", s.Listen)
 	if listenErr != nil {
 		return Result{}, fmt.Errorf("%w: %s: %v", ErrBind, s.Listen, listenErr)
@@ -250,7 +284,8 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 
 	id := s.streams.Add(1)
 	max := packetLimit(s.MaxMessageBytes)
-	pkt, err := packet.Read(conn, max)
+	clientConn := &lockedConn{c: conn}
+	pkt, err := clientConn.Next(max, packet.ProtocolLevel311)
 	if err != nil {
 		if errors.Is(err, packet.ErrOversize) {
 			s.oversize.Add(1)
@@ -267,8 +302,9 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		s.log.Info("expected_connect", "stream", id, "type", pkt.Type)
 		return
 	}
-	if pkt.Connect.ProtocolName != packet.ProtocolName311 || pkt.Connect.ProtocolLevel != packet.ProtocolLevel311 {
-		s.log.Info("unsupported_version", "stream", id, "protocol", pkt.Connect.ProtocolName, "level", pkt.Connect.ProtocolLevel)
+	level := pkt.Connect.ProtocolLevel
+	if pkt.Connect.ProtocolName != packet.ProtocolName311 || (level != packet.ProtocolLevel311 && level != packet.ProtocolLevel5) {
+		s.log.Info("unsupported_version", "stream", id, "protocol", pkt.Connect.ProtocolName, "level", level)
 		return
 	}
 
@@ -281,24 +317,26 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	defer s.untrack(up)
 	defer up.Close()
 
-	client := &lockedConn{c: conn}
 	upstream := &lockedConn{c: up}
 	if err := upstream.Write(pkt.Raw); err != nil {
 		s.log.Info("upstream_unavailable", "upstream", s.Upstream, "err", err.Error())
 		return
 	}
 
+	s.ring.Open(id, s.protocolName(), "")
 	sess := &session{
 		srv:    s,
 		id:     id,
 		ctx:    sessCtx,
 		cancel: cancel,
-		client: client,
+		client: clientConn,
 		up:     upstream,
 		lanes:  newLanes(s.QueueSlots),
 		clock:  s.clock(),
 		engine: s.Engine,
 		max:    max,
+		level:  level,
+		proto:  s.protocolName(),
 	}
 	sess.run()
 }
@@ -333,22 +371,28 @@ func (s *Server) closeTracked() {
 }
 
 func (s *Server) observe(msg proxy.Message, rule, action, topic string, qos byte) {
+	preview, decodeError := inspect.BodyPreview(msg.Payload)
 	if s.ring != nil {
 		s.ring.Add(proxy.Entry{
-			StreamID: msg.StreamID,
-			Dir:      msg.Dir,
-			Index:    msg.Index,
-			Route:    msg.Route,
-			Bytes:    len(msg.Payload),
-			Rule:     rule,
-			Action:   action,
-			Preview:  msg.Payload,
+			StreamID:    msg.StreamID,
+			Protocol:    s.protocolName(),
+			Dir:         msg.Dir,
+			Index:       msg.Index,
+			Route:       msg.Route,
+			Topic:       topic,
+			QoS:         qos,
+			HasQoS:      true,
+			Bytes:       len(msg.Payload),
+			Rule:        rule,
+			Action:      action,
+			Preview:     preview,
+			DecodeError: decodeError,
 		})
 	}
 	if !s.Print || s.Stderr == nil {
 		return
 	}
-	line := inspect.LineMQTT(msg.StreamID, msg.Dir.String(), msg.Index, msg.Route, len(msg.Payload), rule, action, msg.Payload, topic, qos)
+	line := inspect.LineMQTT(msg.StreamID, msg.Dir.String(), msg.Index, msg.Route, len(msg.Payload), rule, action, preview, topic, qos, s.protocolName(), decodeError)
 	s.outMu.Lock()
 	fmt.Fprintln(s.Stderr, line)
 	s.outMu.Unlock()

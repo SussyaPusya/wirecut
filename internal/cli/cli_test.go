@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,11 +37,11 @@ func TestUsage(t *testing.T) {
 		args []string
 	}{
 		{name: "no command", args: nil},
-		{name: "unknown", args: []string{"tui"}},
+		{name: "unknown", args: []string{"nope"}},
 		{name: "proxy missing listen", args: []string{"proxy", "-protocol", "websocket"}},
 		{name: "proxy missing protocol", args: []string{"proxy", "-listen", "127.0.0.1:0"}},
 		{name: "mqtt without upstream", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "mqtt"}},
-		{name: "mqtt-ws not in this slice", args: []string{"proxy", "-listen", "127.0.0.1:0", "-upstream", "127.0.0.1:1", "-protocol", "mqtt-ws"}},
+		{name: "mqtt-ws without upstream", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "mqtt-ws"}},
 		{name: "bad tls", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-tls", "nope"}},
 		{name: "cert without files", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-tls", "cert"}},
 		{name: "upstream cert without key", args: []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "websocket", "-upstream", "127.0.0.1:1", "-upstream-tls", "-upstream-cert", "device.pem"}},
@@ -65,11 +66,72 @@ func TestUsage(t *testing.T) {
 	}
 }
 
-func TestMQTTRequiresUpstream(t *testing.T) {
+func TestTUIRequiresTerminal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	var out, errBuf bytes.Buffer
-	code := Execute(context.Background(), []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", "mqtt"}, &out, &errBuf)
-	if code != ExitUsage || out.Len() != 0 || !strings.Contains(errBuf.String(), "mqtt requires -upstream") {
-		t.Fatalf("code = %d, stdout = %q, stderr = %s", code, out.String(), errBuf.String())
+	code := Execute(ctx, []string{"tui", "-listen", "127.0.0.1:0", "-protocol", "websocket"}, &out, &errBuf)
+	if code != ExitUsage || out.Len() != 0 || !strings.Contains(errBuf.String(), "tui requires a terminal") {
+		t.Fatalf("code = %d stdout=%q stderr=%s", code, out.String(), errBuf.String())
+	}
+}
+
+func TestMQTTWSListens(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var out safeBuf
+	var errBuf bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- Execute(ctx, []string{
+			"proxy", "-listen", "127.0.0.1:0", "-upstream", "127.0.0.1:1",
+			"-protocol", "mqtt-ws", "-grace", "200ms",
+		}, &out, &errBuf)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !strings.HasPrefix(out.String(), "addr=") {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !strings.HasPrefix(out.String(), "addr=") {
+		cancel()
+		t.Fatalf("stdout %q stderr %s", out.String(), errBuf.String())
+	}
+	cancel()
+	select {
+	case code := <-done:
+		if code != ExitOK {
+			t.Fatalf("code %d stderr %s stdout %q", code, errBuf.String(), out.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("proxy did not exit")
+	}
+}
+
+type safeBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *safeBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *safeBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func TestMQTTRequiresUpstream(t *testing.T) {
+	for _, proto := range []string{"mqtt", "mqtt-ws"} {
+		t.Run(proto, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			code := Execute(context.Background(), []string{"proxy", "-listen", "127.0.0.1:0", "-protocol", proto}, &out, &errBuf)
+			if code != ExitUsage || out.Len() != 0 || !strings.Contains(errBuf.String(), "mqtt requires -upstream") {
+				t.Fatalf("code = %d, stdout = %q, stderr = %s", code, out.String(), errBuf.String())
+			}
+		})
 	}
 }
 

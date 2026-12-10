@@ -3,7 +3,7 @@
 //
 //	0  SIGINT/SIGTERM handled, grace elapsed, every -expect matched, strict counters clear
 //	1  expect mismatch, strict violation, forced second signal, or recovered panic
-//	2  flags, YAML, a forbidden cleartext listen address, TLS configuration, or MQTT without -upstream
+//	2  flags, YAML, a forbidden cleartext listen address, TLS configuration, MQTT without -upstream, or tui without a terminal
 //	3  bind failed
 package main
 

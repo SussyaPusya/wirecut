@@ -30,6 +30,7 @@ type item struct {
 	retain   bool
 	dup      bool
 	packetID uint16
+	props    []byte
 	dec      rules.Decision
 	reserved int64
 	inj      *rules.Injection

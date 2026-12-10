@@ -29,23 +29,24 @@ func HexPreview(b []byte) []byte {
 
 // Line formats one inspector record for stderr.
 // Quotes and newlines in the preview are escaped so the record stays one line.
-func Line(streamID uint64, dir string, index uint64, route string, n int, rule, action string, preview []byte) string {
-	return line(streamID, dir, index, route, n, rule, action, preview, "")
+// An empty protocol omits protocol= so the canonical record stays unchanged.
+func Line(streamID uint64, dir string, index uint64, route string, n int, rule, action string, preview []byte, protocol string) string {
+	return line(streamID, dir, index, route, n, rule, action, preview, "", protocol)
 }
 
 // LineDecoded is Line with an optional decode_error mark.
-// An empty decodeError leaves the record unchanged.
-func LineDecoded(streamID uint64, dir string, index uint64, route string, n int, rule, action string, preview []byte, decodeError string) string {
-	return line(streamID, dir, index, route, n, rule, action, preview, decodeError)
+// An empty decodeError leaves that mark off the record.
+func LineDecoded(streamID uint64, dir string, index uint64, route string, n int, rule, action string, preview []byte, decodeError, protocol string) string {
+	return line(streamID, dir, index, route, n, rule, action, preview, decodeError, protocol)
 }
 
 // LineMQTT is Line with the topic and qos of one PUBLISH.
 // topic and qos are appended so the shared prefix stays one record.
-func LineMQTT(streamID uint64, dir string, index uint64, route string, n int, rule, action string, preview []byte, topic string, qos byte) string {
-	return line(streamID, dir, index, route, n, rule, action, preview, "") + fmt.Sprintf(" topic=%s qos=%d", topic, qos)
+func LineMQTT(streamID uint64, dir string, index uint64, route string, n int, rule, action string, preview []byte, topic string, qos byte, protocol, decodeError string) string {
+	return line(streamID, dir, index, route, n, rule, action, preview, decodeError, protocol) + fmt.Sprintf(" topic=%s qos=%d", topic, qos)
 }
 
-func line(streamID uint64, dir string, index uint64, route string, n int, rule, action string, preview []byte, decodeError string) string {
+func line(streamID uint64, dir string, index uint64, route string, n int, rule, action string, preview []byte, decodeError, protocol string) string {
 	if rule == "" {
 		rule = "-"
 	}
@@ -57,6 +58,9 @@ func line(streamID uint64, dir string, index uint64, route string, n int, rule, 
 	}
 	base := fmt.Sprintf("stream=%d dir=%s index=%d route=%s bytes=%d rule=%s action=%s preview=%q",
 		streamID, dir, index, route, n, rule, action, string(preview))
+	if protocol != "" {
+		base += " protocol=" + protocol
+	}
 	if decodeError == "" {
 		return base
 	}

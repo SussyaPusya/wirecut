@@ -5,6 +5,13 @@
 //	wirecut ca init [-home dir]
 //	wirecut ca path [-home dir]
 //	wirecut proxy [flags]
+//	wirecut tui [same flags as proxy]
+//
+// tui draws the stream list and the messages of the selected stream.
+// It reads the inspector ring. The relay does not wait for a key, and the
+// view cannot edit a payload. Mutations stay in the YAML rules.
+// If stdout is not a terminal, tui exits 2 and prints "tui requires a terminal".
+// proxy does not draw this view and does not need a terminal.
 //
 // Listener TLS is -tls=off|mitm|cert, default off.
 // off is plaintext. A non-loopback address exits 2 unless -allow-cleartext-public is set.
@@ -26,12 +33,22 @@
 // MQTT (-protocol=mqtt) is an inline splice. The client connects to wirecut,
 // and wirecut opens a second TCP connection to -upstream. There is no embedded
 // broker. -upstream is required; without it the process exits 2.
-// The codec is MQTT 3.1.1. A packet a rule does not change is written as the
-// original bytes. Only PUBLISH is indexed. Delay, drop, and rewrite apply to
-// QoS 0 and 1. Dropping QoS 1 sends a PUBACK to the sender. QoS 2 is forwarded
-// unchanged, and a mutation that would have matched increments skipped_qos2.
+// The codec is MQTT 3.1.1 and MQTT 5. A packet a rule does not change is written
+// as the original bytes, so its properties are not re-encoded. A payload rewrite
+// copies the original property block unchanged. Only PUBLISH is indexed.
+// Delay, drop, and rewrite apply to QoS 0 and 1. Dropping QoS 1 sends a PUBACK
+// to the sender. QoS 2 is forwarded unchanged, and a mutation that would have
+// matched increments skipped_qos2. An explicit qos: 2 on a rule is a load error.
+// close sends DISCONNECT to the broker first and then the client, so a Will is
+// not provoked. On MQTT 5 that DISCONNECT carries a reason code (default 0x00).
 // PINGREQ and QoS acknowledgements do not wait behind a delayed PUBLISH.
-// MQTT 5 and MQTT over WebSocket are a later slice.
+// Shared subscriptions and retained messages are forwarded as the original bytes.
+//
+// MQTT over WebSocket (-protocol=mqtt-ws) is that same splice. WebSocket is the
+// transport: one binary message carries one MQTT control packet, and the packet
+// uses the MQTT codec and rules. A text frame closes the connection. A message
+// over the size limit closes it as well. -upstream is required. There is no
+// second MQTT implementation for this transport.
 //
 // gRPC without -tls speaks HTTP/2 cleartext (h2c). With -tls the ALPN is h2.
 // WebSocket stays HTTP/1.1 and does not offer h2. HTTP/3 is not used.
@@ -50,11 +67,20 @@
 //
 //	0  clean shutdown: expectations matched and strict counters are clear
 //	1  expectation mismatch, strict violation, or a forced second signal
-//	2  flags, YAML, a forbidden cleartext listen address, TLS configuration, or MQTT without -upstream
+//	2  flags, YAML, a forbidden cleartext listen address, TLS configuration, MQTT without -upstream, or tui without a terminal
 //	3  bind failed
+//
+// -print=messages writes one stderr line per message:
+//
+//	stream=1 dir=upstream_to_client index=3 route=/feed bytes=12 rule=ws-third-504 action=close preview="..." protocol=websocket
+//
+// MQTT lines also carry topic= and qos=. A protobuf body with a schema is one
+// line of protojson. JSON is compacted. A body that cannot be decoded is hex,
+// with decode_error=unmarshal or decode_error=no_schema. Forwarding is unchanged.
 package cli
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -75,6 +101,7 @@ import (
 	"github.com/SussyaPusya/wirecut/internal/proxy"
 	"github.com/SussyaPusya/wirecut/internal/rules"
 	"github.com/SussyaPusya/wirecut/internal/tlsx"
+	"github.com/SussyaPusya/wirecut/internal/tui"
 	"github.com/SussyaPusya/wirecut/internal/ws"
 )
 
@@ -94,7 +121,7 @@ const (
 // Execute runs one command. proxy blocks until ctx is cancelled.
 func Execute(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: wirecut <command>\ncommands: proxy, check, ca, version")
+		fmt.Fprintln(stderr, "usage: wirecut <command>\ncommands: proxy, tui, check, ca, version")
 		return ExitUsage
 	}
 	switch args[0] {
@@ -111,6 +138,8 @@ func Execute(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return caCmd(args[1:], stdout, stderr)
 	case "proxy":
 		return proxyCmd(ctx, args[1:], stdout, stderr)
+	case "tui":
+		return tuiCmd(ctx, args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n", args[0])
 		return ExitUsage
@@ -145,11 +174,31 @@ func checkCmd(args []string, stderr io.Writer) int {
 }
 
 func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("proxy", flag.ContinueOnError)
+	cfg, code := prepareProxy(ctx, "proxy", args, stdout, stderr)
+	if code != 0 {
+		return code
+	}
+	return runProxy(ctx, cfg)
+}
+
+func tuiCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	cfg, code := prepareProxy(ctx, "tui", args, stdout, stderr)
+	if code != 0 {
+		return code
+	}
+	if !isTerminal(stdout) {
+		fmt.Fprintln(stderr, "tui requires a terminal")
+		return ExitUsage
+	}
+	return runTUI(ctx, cfg, stdout)
+}
+
+func prepareProxy(ctx context.Context, cmd string, args []string, stdout, stderr io.Writer) (runConfig, int) {
+	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	listen := fs.String("listen", "", "listen address host:port (required; no default)")
 	upstream := fs.String("upstream", "", "upstream host:port; empty is stub mode for websocket and grpc")
-	protocol := fs.String("protocol", "", "protocol (required): websocket, grpc, or mqtt")
+	protocol := fs.String("protocol", "", "protocol (required): websocket, grpc, mqtt, or mqtt-ws")
 	upstreamPath := fs.String("upstream-path", "", "replace the WebSocket path; client query is kept when this has no query")
 	maxMessage := fs.Int64("max-message-bytes", proxy.DefaultMaxMessageBytes, "maximum assembled message size")
 	queueSlots := fs.Int("queue-slots", proxy.DefaultQueueSlots, "queue slots per direction")
@@ -182,37 +231,40 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	var expect expectFlags
 	fs.Var(&expect, "expect", "name=count checked on exit after SIGINT or SIGTERM; repeatable")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: wirecut proxy -listen host:port -protocol websocket|grpc|mqtt [-upstream host:port] [-tls off|mitm|cert] [-rules file.yaml] [-proto file|dir] [-descriptor-set file] [-reflect] [-expect name=count]")
+		fmt.Fprintf(stderr, "usage: wirecut %s -listen host:port -protocol websocket|grpc|mqtt|mqtt-ws [-upstream host:port] [-tls off|mitm|cert] [-rules file.yaml] [-proto file|dir] [-descriptor-set file] [-reflect] [-expect name=count]\n", cmd)
+		if cmd == "tui" {
+			fmt.Fprintln(stderr, "stdout must be a terminal. The view lists streams while messages keep moving.")
+		}
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
-		return ExitUsage
+		return runConfig{}, ExitUsage
 	}
 	if fs.NArg() != 0 {
 		fmt.Fprintf(stderr, "unexpected argument %q\n", fs.Arg(0))
-		return ExitUsage
+		return runConfig{}, ExitUsage
 	}
 	if strings.TrimSpace(*listen) == "" {
 		fmt.Fprintln(stderr, "listen address is required")
-		return ExitUsage
+		return runConfig{}, ExitUsage
 	}
 	if _, _, err := net.SplitHostPort(strings.TrimSpace(*listen)); err != nil {
 		fmt.Fprintf(stderr, "listen: %v\n", err)
-		return ExitUsage
+		return runConfig{}, ExitUsage
 	}
 	if strings.TrimSpace(*protocol) == "" {
 		fmt.Fprintln(stderr, "protocol is required")
-		return ExitUsage
+		return runConfig{}, ExitUsage
 	}
 	switch *protocol {
-	case "websocket", "grpc", "mqtt":
+	case "websocket", "grpc", "mqtt", "mqtt-ws":
 	default:
 		fmt.Fprintf(stderr, "protocol %q is not supported\n", *protocol)
-		return ExitUsage
+		return runConfig{}, ExitUsage
 	}
-	if *protocol == "mqtt" && strings.TrimSpace(*upstream) == "" {
+	if (*protocol == "mqtt" || *protocol == "mqtt-ws") && strings.TrimSpace(*upstream) == "" {
 		fmt.Fprintln(stderr, "mqtt requires -upstream")
-		return ExitUsage
+		return runConfig{}, ExitUsage
 	}
 	tlsCfg := tlsSettings{
 		mode:             *tlsMode,
@@ -230,13 +282,13 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	if err := tlsCfg.validate(); err != nil {
 		fmt.Fprintln(stderr, err.Error())
-		return ExitUsage
+		return runConfig{}, ExitUsage
 	}
 	switch *printMode {
 	case "none", "messages":
 	default:
 		fmt.Fprintf(stderr, "print %q is not supported\n", *printMode)
-		return ExitUsage
+		return runConfig{}, ExitUsage
 	}
 	format := *logFormat
 	if format == "" {
@@ -250,15 +302,15 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	case "text", "json":
 	default:
 		fmt.Fprintf(stderr, "log-format %q is not supported\n", format)
-		return ExitUsage
+		return runConfig{}, ExitUsage
 	}
 	if *maxMessage <= 0 || *queueSlots <= 0 || *maxBuffer <= 0 || *maxStreams <= 0 || *inspectSlots < 0 || *grace < 0 {
 		fmt.Fprintln(stderr, "limits must be positive")
-		return ExitUsage
+		return runConfig{}, ExitUsage
 	}
 	if *maxMessage > *maxBuffer {
 		fmt.Fprintln(stderr, "max message size exceeds the buffer budget")
-		return ExitUsage
+		return runConfig{}, ExitUsage
 	}
 	var eng *rules.Engine
 	if len(ruleFiles) > 0 {
@@ -266,12 +318,12 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		eng, lerr = rules.LoadFiles([]string(ruleFiles))
 		if lerr != nil {
 			fmt.Fprintln(stderr, lerr.Error())
-			return ExitUsage
+			return runConfig{}, ExitUsage
 		}
 	}
 	if err := expect.known(eng); err != nil {
 		fmt.Fprintln(stderr, err.Error())
-		return ExitUsage
+		return runConfig{}, ExitUsage
 	}
 	var schemas *proto.Registry
 	if len(descriptorSets) > 0 || len(protoFiles) > 0 {
@@ -283,7 +335,7 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		})
 		if lerr != nil {
 			fmt.Fprintln(stderr, lerr.Error())
-			return ExitUsage
+			return runConfig{}, ExitUsage
 		}
 	}
 
@@ -301,29 +353,115 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	listenerTLS, upstreamDialTLS, terr := tlsCfg.configs(*protocol, stderr, logger)
 	if terr != nil {
 		fmt.Fprintln(stderr, terr.Error())
-		return ExitUsage
+		return runConfig{}, ExitUsage
 	}
 
-	started, counts, oversize, skippedQoS2, err := serveProxy(ctx, *protocol, proxyOpts{
-		listen:       strings.TrimSpace(*listen),
-		upstream:     strings.TrimSpace(*upstream),
-		upstreamPath: *upstreamPath,
-		maxMessage:   *maxMessage,
-		queueSlots:   *queueSlots,
-		maxBuffer:    *maxBuffer,
-		maxStreams:   *maxStreams,
-		inspectSlots: *inspectSlots,
-		print:        *printMode == "messages",
-		grace:        *grace,
-		logger:       logger,
-		stdout:       stdout,
-		stderr:       stderr,
-		engine:       eng,
-		schemas:      schemas,
-		reflect:      *reflectSchema,
-		listenerTLS:  listenerTLS,
-		upstreamTLS:  upstreamDialTLS,
-	})
+	return runConfig{
+		protocol: *protocol,
+		expect:   expect,
+		strict:   *strict,
+		opts: proxyOpts{
+			listen:       strings.TrimSpace(*listen),
+			upstream:     strings.TrimSpace(*upstream),
+			upstreamPath: *upstreamPath,
+			maxMessage:   *maxMessage,
+			queueSlots:   *queueSlots,
+			maxBuffer:    *maxBuffer,
+			maxStreams:   *maxStreams,
+			inspectSlots: *inspectSlots,
+			print:        *printMode == "messages",
+			grace:        *grace,
+			logger:       logger,
+			stdout:       stdout,
+			stderr:       stderr,
+			engine:       eng,
+			schemas:      schemas,
+			reflect:      *reflectSchema,
+			listenerTLS:  listenerTLS,
+			upstreamTLS:  upstreamDialTLS,
+		},
+	}, 0
+}
+
+type runConfig struct {
+	protocol string
+	opts     proxyOpts
+	expect   expectFlags
+	strict   bool
+}
+
+func runProxy(ctx context.Context, cfg runConfig) int {
+	started, counts, oversize, skipped, err := serveProxy(ctx, cfg.protocol, cfg.opts)
+	return finish(cfg.opts.stdout, cfg.opts.stderr, cfg, started, counts, oversize, skipped, err)
+}
+
+func runTUI(ctx context.Context, cfg runConfig, stdout io.Writer) int {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	ring := proxy.NewRing(cfg.opts.inspectSlots)
+	cfg.opts.inspect = ring
+	pr, pw := io.Pipe()
+	cfg.opts.stdout = pw
+
+	type result struct {
+		started  bool
+		counts   []rules.Count
+		oversize int64
+		skipped  int64
+		err      error
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		started, counts, oversize, skipped, err := serveProxy(ctx, cfg.protocol, cfg.opts)
+		_ = pw.Close()
+		resCh <- result{started, counts, oversize, skipped, err}
+	}()
+	lineCh := make(chan string, 1)
+	go func() {
+		line, err := bufio.NewReader(pr).ReadString('\n')
+		if err == nil && strings.HasPrefix(line, "addr=") {
+			lineCh <- line
+		}
+		_, _ = io.Copy(io.Discard, pr)
+	}()
+
+	var addrLine string
+	select {
+	case addrLine = <-lineCh:
+	case res := <-resCh:
+		select {
+		case addrLine = <-lineCh:
+		default:
+		}
+		return finishTUI(stdout, cfg, addrLine, res.started, res.counts, res.oversize, res.skipped, res.err)
+	}
+
+	addr := strings.TrimSpace(strings.TrimPrefix(addrLine, "addr="))
+	runErr := tui.Run(ctx, ring, cfg.protocol, addr, stdout, os.Stdin, cancel)
+	cancel()
+	res := <-resCh
+	code := finishTUI(stdout, cfg, addrLine, res.started, res.counts, res.oversize, res.skipped, res.err)
+	if runErr != nil && code == ExitOK {
+		fmt.Fprintln(cfg.opts.stderr, runErr.Error())
+		return ExitFailure
+	}
+	if runErr != nil {
+		fmt.Fprintln(cfg.opts.stderr, runErr.Error())
+	}
+	return code
+}
+
+func finishTUI(stdout io.Writer, cfg runConfig, addrLine string, started bool, counts []rules.Count, oversize, skipped int64, err error) int {
+	if addrLine != "" {
+		if _, werr := io.WriteString(stdout, addrLine); werr != nil && err == nil {
+			err = werr
+		}
+	}
+	return finish(stdout, cfg.opts.stderr, cfg, started, counts, oversize, skipped, err)
+}
+
+func finish(stdout, stderr io.Writer, cfg runConfig, started bool, counts []rules.Count, oversize, skipped int64, err error) int {
 	if started {
 		if werr := writeCounts(stdout, counts); werr != nil && err == nil {
 			err = werr
@@ -337,11 +475,11 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintln(stderr, err.Error())
 		return ExitFailure
 	}
-	if eerr := eng.Expect(expect.m); eerr != nil {
+	if eerr := cfg.opts.engine.Expect(cfg.expect.m); eerr != nil {
 		fmt.Fprintln(stderr, eerr.Error())
 		return ExitFailure
 	}
-	if *strict && (oversize > 0 || skippedQoS2 > 0) {
+	if cfg.strict && (oversize > 0 || skipped > 0) {
 		return ExitFailure
 	}
 	return ExitOK
@@ -356,6 +494,7 @@ type proxyOpts struct {
 	maxBuffer    int64
 	maxStreams   int
 	inspectSlots int
+	inspect      *proxy.Ring
 	print        bool
 	grace        time.Duration
 	logger       *slog.Logger
@@ -370,15 +509,17 @@ type proxyOpts struct {
 
 func serveProxy(ctx context.Context, protocol string, o proxyOpts) (bool, []rules.Count, int64, int64, error) {
 	switch protocol {
-	case "mqtt":
+	case "mqtt", "mqtt-ws":
 		res, err := (&mqtt.Server{
 			Listen:          o.listen,
 			Upstream:        o.upstream,
+			UpstreamPath:    o.upstreamPath,
 			MaxMessageBytes: o.maxMessage,
 			QueueSlots:      o.queueSlots,
 			MaxBufferBytes:  o.maxBuffer,
 			MaxStreams:      o.maxStreams,
 			InspectSlots:    o.inspectSlots,
+			Inspect:         o.inspect,
 			Print:           o.print,
 			Grace:           o.grace,
 			Logger:          o.logger,
@@ -387,6 +528,7 @@ func serveProxy(ctx context.Context, protocol string, o proxyOpts) (bool, []rule
 			Engine:          o.engine,
 			TLS:             o.listenerTLS,
 			UpstreamTLS:     o.upstreamTLS,
+			WebSocket:       protocol == "mqtt-ws",
 		}).Serve(ctx)
 		return res.Started, res.Counts, res.Oversize, res.SkippedQoS2, err
 	case "grpc":
@@ -398,6 +540,7 @@ func serveProxy(ctx context.Context, protocol string, o proxyOpts) (bool, []rule
 			MaxBufferBytes:  o.maxBuffer,
 			MaxStreams:      o.maxStreams,
 			InspectSlots:    o.inspectSlots,
+			Inspect:         o.inspect,
 			Print:           o.print,
 			Grace:           o.grace,
 			Logger:          o.logger,
@@ -420,6 +563,7 @@ func serveProxy(ctx context.Context, protocol string, o proxyOpts) (bool, []rule
 			MaxBufferBytes:  o.maxBuffer,
 			MaxStreams:      o.maxStreams,
 			InspectSlots:    o.inspectSlots,
+			Inspect:         o.inspect,
 			Print:           o.print,
 			Grace:           o.grace,
 			Logger:          o.logger,

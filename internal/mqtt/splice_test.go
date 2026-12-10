@@ -3,6 +3,7 @@ package mqtt
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"net"
@@ -149,6 +150,15 @@ func (r *recorder) types() []byte {
 
 func listenBroker(t *testing.T, rec *recorder) (string, <-chan struct{}) {
 	t.Helper()
+	return listenBrokerAt(t, rec, packet.ProtocolLevel311)
+}
+
+// mqtt5Connack is a MQTT 5 CONNACK, reason 0, with user property k=v.
+// The splice must write these bytes to the client unchanged.
+var mqtt5Connack = []byte{0x20, 0x0a, 0x00, 0x00, 0x07, 0x26, 0x00, 0x01, 'k', 0x00, 0x01, 'v'}
+
+func listenBrokerAt(t *testing.T, rec *recorder, level byte) (string, <-chan struct{}) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -169,18 +179,26 @@ func listenBroker(t *testing.T, rec *recorder) (string, <-chan struct{}) {
 				defer c.Close()
 				for {
 					_ = c.SetReadDeadline(time.Now().Add(15 * time.Second))
-					pkt, err := packet.Read(c, 1<<20)
+					pkt, err := packet.ReadAtLevel(c, 1<<20, level)
 					if err != nil {
 						return
 					}
 					rec.add(pkt)
 					switch pkt.Type {
 					case packet.TypeConnect:
-						_, _ = c.Write([]byte{0x20, 0x02, 0x00, 0x00})
+						if level == packet.ProtocolLevel5 {
+							_, _ = c.Write(mqtt5Connack)
+						} else {
+							_, _ = c.Write([]byte{0x20, 0x02, 0x00, 0x00})
+						}
 					case packet.TypePingreq:
 						_, _ = c.Write([]byte{0xd0, 0x00})
 					case packet.TypeSubscribe:
-						if len(pkt.Raw) >= 4 {
+						if level == packet.ProtocolLevel5 {
+							if id, ok := headerPacketID(pkt.Raw); ok {
+								_, _ = c.Write([]byte{0x90, 0x04, byte(id >> 8), byte(id), 0x00, 0x00})
+							}
+						} else if len(pkt.Raw) >= 4 {
 							_, _ = c.Write([]byte{0x90, 0x03, pkt.Raw[2], pkt.Raw[3], 0x00})
 						}
 					case packet.TypePublish:
@@ -193,6 +211,24 @@ func listenBroker(t *testing.T, rec *recorder) (string, <-chan struct{}) {
 		}
 	}()
 	return ln.Addr().String(), accepted
+}
+
+func headerPacketID(raw []byte) (uint16, bool) {
+	if len(raw) < 2 {
+		return 0, false
+	}
+	i := 1
+	for i < len(raw) && i < 5 {
+		b := raw[i]
+		i++
+		if b&0x80 == 0 {
+			break
+		}
+	}
+	if len(raw) < i+2 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint16(raw[i : i+2]), true
 }
 
 func mustHex(t *testing.T, h string) []byte {
@@ -213,8 +249,13 @@ func writeAll(t *testing.T, c net.Conn, b []byte) {
 
 func readPacket(t *testing.T, c net.Conn, d time.Duration) packet.Packet {
 	t.Helper()
+	return readPacketAt(t, c, packet.ProtocolLevel311, d)
+}
+
+func readPacketAt(t *testing.T, c net.Conn, level byte, d time.Duration) packet.Packet {
+	t.Helper()
 	_ = c.SetReadDeadline(time.Now().Add(d))
-	pkt, err := packet.Read(c, 1<<20)
+	pkt, err := packet.ReadAtLevel(c, 1<<20, level)
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}

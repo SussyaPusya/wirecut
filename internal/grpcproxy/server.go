@@ -59,13 +59,16 @@ type Server struct {
 	MaxBufferBytes  int64
 	MaxStreams      int
 	InspectSlots    int
-	Print           bool
-	Grace           time.Duration
-	Logger          *slog.Logger
-	Stdout          io.Writer
-	Stderr          io.Writer
-	Engine          *rules.Engine
-	Clock           clock.Clock
+	// Inspect is the preview ring. Nil means Serve allocates one from InspectSlots.
+	// The pump writes the ring and never waits for a reader.
+	Inspect *proxy.Ring
+	Print   bool
+	Grace   time.Duration
+	Logger  *slog.Logger
+	Stdout  io.Writer
+	Stderr  io.Writer
+	Engine  *rules.Engine
+	Clock   clock.Clock
 	// Schemas are descriptor sets and .proto files compiled at startup.
 	Schemas *proto.Registry
 	// Reflect asks upstream Server Reflection for methods missing from Schemas.
@@ -147,7 +150,11 @@ func (s *Server) normalize() error {
 	}
 	s.log = s.Logger
 	s.budget = proxy.NewBudget(s.MaxBufferBytes)
-	s.ring = proxy.NewRing(s.InspectSlots)
+	if s.Inspect != nil {
+		s.ring = s.Inspect
+	} else {
+		s.ring = proxy.NewRing(s.InspectSlots)
+	}
 	s.gate.max = s.MaxStreams
 	return nil
 }
@@ -295,6 +302,7 @@ func (s *Server) handle(_ any, ss grpc.ServerStream) error {
 	} else {
 		c.prepareSchema()
 	}
+	s.ring.Open(c.id, "grpc", route)
 	if !c.stub {
 		md, _ := metadata.FromIncomingContext(ss.Context())
 		// The box is filled by the client stats handler when upstream headers arrive.
@@ -339,20 +347,22 @@ func (s *Server) observe(msg proxy.Message, rule, action string, preview []byte,
 	}
 	if s.ring != nil {
 		s.ring.Add(proxy.Entry{
-			StreamID: msg.StreamID,
-			Dir:      msg.Dir,
-			Index:    msg.Index,
-			Route:    msg.Route,
-			Bytes:    len(msg.Payload),
-			Rule:     rule,
-			Action:   action,
-			Preview:  preview,
+			StreamID:    msg.StreamID,
+			Protocol:    "grpc",
+			Dir:         msg.Dir,
+			Index:       msg.Index,
+			Route:       msg.Route,
+			Bytes:       len(msg.Payload),
+			Rule:        rule,
+			Action:      action,
+			Preview:     preview,
+			DecodeError: decodeError,
 		})
 	}
 	if !s.Print || s.Stderr == nil {
 		return
 	}
-	line := inspect.LineDecoded(msg.StreamID, msg.Dir.String(), msg.Index, msg.Route, len(msg.Payload), rule, action, preview, decodeError)
+	line := inspect.LineDecoded(msg.StreamID, msg.Dir.String(), msg.Index, msg.Route, len(msg.Payload), rule, action, preview, decodeError, "grpc")
 	s.outMu.Lock()
 	fmt.Fprintln(s.Stderr, line)
 	s.outMu.Unlock()

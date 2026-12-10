@@ -201,7 +201,104 @@ func TestEncodePUBACKAndDisconnect(t *testing.T) {
 	if got := hex.EncodeToString(EncodeDisconnect()); got != "e000" {
 		t.Fatalf("disconnect %s", got)
 	}
+	if got := hex.EncodeToString(EncodeDisconnect5(ReasonNormal)); got != "e0020000" {
+		t.Fatalf("disconnect5 %s", got)
+	}
+	if got := hex.EncodeToString(EncodeDisconnect5(0x80)); got != "e0028000" {
+		t.Fatalf("disconnect5 reason %s", got)
+	}
 	if _, err := EncodePublish(Publish{QoS: 1, Topic: "a/b", Payload: []byte("hi")}); err != ErrMalformed {
 		t.Fatalf("qos1 without id: %v", err)
+	}
+}
+
+func TestMQTT5PublishKeepsPropertyBytes(t *testing.T) {
+	// Two user properties, z then a, so a sorted re-encode would swap them.
+	// The length prefix is part of the block that must be copied unchanged.
+	props := []byte{
+		0x0e,
+		0x26, 0x00, 0x01, 'z', 0x00, 0x01, '1',
+		0x26, 0x00, 0x01, 'a', 0x00, 0x01, '2',
+	}
+	// A non-minimal length of zero must survive a rewrite rather than being
+	// canonicalized to a single 0x00.
+	odd := []byte{0x80, 0x00}
+	cases := []Publish{
+		{Topic: "a/b", Payload: []byte("hi"), Props: props},
+		{QoS: 1, Topic: "a/b", PacketID: 7, Payload: []byte("hi"), Props: props, Retain: true},
+		{QoS: 2, Topic: "t", PacketID: 2, Payload: []byte("z"), Props: []byte{0x00}},
+		{Topic: "", Payload: []byte("alias"), Props: props},
+		{Topic: "a/b", Payload: []byte("hi"), Props: odd},
+	}
+	for _, pub := range cases {
+		raw, err := EncodePublish(pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkt, err := ReadAtLevel(bytes.NewReader(raw), 1024, ProtocolLevel5)
+		if err != nil {
+			t.Fatalf("read %x: %v", raw, err)
+		}
+		if !bytes.Equal(pkt.Raw, raw) {
+			t.Fatalf("raw = %x, want %x", pkt.Raw, raw)
+		}
+		if pkt.Publish == nil || !bytes.Equal(pkt.Publish.Props, pub.Props) || string(pkt.Publish.Payload) != string(pub.Payload) {
+			t.Fatalf("publish %+v", pkt.Publish)
+		}
+		again, err := EncodePublish(Publish{
+			Dup: pub.Dup, QoS: pub.QoS, Retain: pub.Retain, Topic: pub.Topic,
+			PacketID: pub.PacketID, Payload: []byte("yo"), Props: pkt.Publish.Props,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadAtLevel(bytes.NewReader(again), 1024, ProtocolLevel5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got.Publish.Props, pub.Props) || string(got.Publish.Payload) != "yo" {
+			t.Fatalf("rewritten props %x payload %q", got.Publish.Props, got.Publish.Payload)
+		}
+	}
+}
+
+func TestMQTT5ControlPackets(t *testing.T) {
+	cases := []string{
+		"2003000000",               // CONNACK, empty properties
+		"200a0000072600016b000176", // CONNACK with user property
+		"400400071000",             // PUBACK id 7, reason 0x10, empty properties
+		"40020007",                 // short PUBACK, success
+		"e000",                     // DISCONNECT, implied normal
+		"e00100",                   // DISCONNECT reason only
+		"e0028000",                 // DISCONNECT reason 0x80, empty properties
+		"f000",                     // AUTH, implied success
+		"f0021800",                 // AUTH continue, empty properties
+		"820700010000016100",       // SUBSCRIBE id 1, empty properties, topic "a"
+		"900400010000",             // SUBACK id 1, empty properties, granted 0
+	}
+	for _, h := range cases {
+		raw, err := hex.DecodeString(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkt, err := ReadAtLevel(bytes.NewReader(raw), 1024, ProtocolLevel5)
+		if err != nil {
+			t.Fatalf("%s: %v", h, err)
+		}
+		if !bytes.Equal(pkt.Raw, raw) {
+			t.Fatalf("%s raw %x", h, pkt.Raw)
+		}
+	}
+	// A property length that runs past the body is malformed.
+	raw, _ := hex.DecodeString("30060003612f6201")
+	if _, err := ReadAtLevel(bytes.NewReader(raw), 1024, ProtocolLevel5); err != ErrMalformed {
+		t.Fatalf("truncated properties: %v", err)
+	}
+	// 3.1.1 still rejects a MQTT 5 CONNACK and an AUTH packet.
+	for _, h := range []string{"2003000000", "f000"} {
+		raw, _ := hex.DecodeString(h)
+		if _, err := Read(bytes.NewReader(raw), 1024); err != ErrMalformed {
+			t.Fatalf("level 4 accepted %s", h)
+		}
 	}
 }
