@@ -1,0 +1,95 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: setup go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      # The race detector links with cgo. The static job builds the release
+      # binary with CGO_ENABLED=0. This step is not wrapped in a retry.
+      - name: test
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 -timeout 180s ./...
+
+  static:
+    name: static binary
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: setup go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: build
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -eu
+          go build -trimpath -ldflags "-s -w" -o wirecut ./cmd/wirecut
+          go version -m wirecut | grep -q 'CGO_ENABLED=0'
+          go version -m wirecut | grep -q -- '-trimpath'
+          file wirecut
+          if ldd wirecut 2>&1 | grep -E -q 'not a dynamic executable|statically linked'; then
+            exit 0
+          fi
+          echo "wirecut is dynamically linked" >&2
+          ldd wirecut >&2 || true
+          exit 1
+
+      - name: version
+        run: ./wirecut version
+
+      - name: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: wirecut
+          path: wirecut
+          if-no-files-found: error
+
+  image:
+    name: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: build
+        run: |
+          set -eu
+          docker build -t wirecut:ci .
+          entry="$(docker image inspect wirecut:ci --format '{{json .Config.Entrypoint}}')"
+          user="$(docker image inspect wirecut:ci --format '{{.Config.User}}')"
+          test "$entry" = '["/wirecut"]'
+          test "$user" = "nonroot"
+          id="$(docker create wirecut:ci)"
+          docker cp "$id:/etc/ssl/certs/ca-certificates.crt" ca-certificates.crt
+          docker rm "$id" >/dev/null
+          test -s ca-certificates.crt
+          docker run --rm wirecut:ci version

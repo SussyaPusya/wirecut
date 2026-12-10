@@ -12,6 +12,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"google.golang.org/protobuf/reflect/protoreflect"
+
+	"github.com/SussyaPusya/wirecut/internal/proto"
 	"github.com/SussyaPusya/wirecut/internal/proxy"
 )
 
@@ -48,12 +51,15 @@ func (k Kind) String() string {
 
 // Input is one assembled message plus the protocol the listener is speaking.
 // Topic, QoS, and Retain are set by MQTT. WebSocket leaves them empty.
+// MsgDesc is the protobuf message for this payload when a schema resolved.
+// A nil descriptor means rewrite.set and the json predicate have nothing to decode.
 type Input struct {
 	Protocol string
 	Msg      proxy.Message
 	Topic    string
 	QoS      *byte
 	Retain   *bool
+	MsgDesc  protoreflect.MessageDescriptor
 }
 
 // Injection is an extra message created by a rule.
@@ -213,16 +219,16 @@ func (e *Engine) Decide(in Input) Decision {
 		if r.hasIndex && r.index != h.n {
 			continue
 		}
-		if !r.predicate(in.Msg.Payload) {
+		if !r.predicate(in.Msg.Payload, in.MsgDesc) {
 			continue
 		}
 		e.fires[h.idx]++
-		return e.decision(r, in.Msg.Payload)
+		return e.decision(r, in.Msg.Payload, in.MsgDesc)
 	}
 	return Decision{}
 }
 
-func (e *Engine) decision(r *rule, payload []byte) Decision {
+func (e *Engine) decision(r *rule, payload []byte, desc protoreflect.MessageDescriptor) Decision {
 	d := Decision{
 		Matched:     true,
 		Rule:        r.name,
@@ -246,7 +252,7 @@ func (e *Engine) decision(r *rule, payload []byte) Decision {
 	if r.kind != KindRewrite {
 		return d
 	}
-	out, err := r.applyRewrite(payload)
+	out, err := r.applyRewrite(payload, desc)
 	if err != nil {
 		e.rewriteErrors++
 		d.RewriteFailed = true
@@ -317,7 +323,7 @@ func splitMethod(route string) (service, method string, ok bool) {
 	return service, method, true
 }
 
-func (r *rule) predicate(payload []byte) bool {
+func (r *rule) predicate(payload []byte, desc protoreflect.MessageDescriptor) bool {
 	if r.hasUTF8 {
 		if !utf8.Valid(payload) || !strings.Contains(string(payload), r.utf8) {
 			return false
@@ -326,19 +332,58 @@ func (r *rule) predicate(payload []byte) bool {
 	if r.hasHex && !bytes.HasPrefix(payload, r.hex) {
 		return false
 	}
-	if r.json != nil && !jsonPredicate(payload, r.json) {
+	if r.json != nil && !matchJSON(r, payload, desc) {
 		return false
 	}
 	return true
 }
 
-func (r *rule) applyRewrite(payload []byte) ([]byte, error) {
+func matchJSON(r *rule, payload []byte, desc protoreflect.MessageDescriptor) bool {
+	if r.protocol == "grpc" {
+		if desc == nil {
+			return false
+		}
+		got, ok := proto.Value(desc, payload, protoSteps(r.json.path))
+		if !ok {
+			return false
+		}
+		if r.json.hasContains {
+			return jsonContains(got, r.json.contains)
+		}
+		return equalJSON(got, r.json.eq)
+	}
+	return jsonPredicate(payload, r.json)
+}
+
+func protoSteps(path []seg) []proto.Step {
+	out := make([]proto.Step, len(path))
+	for i, s := range path {
+		if s.isIdx {
+			out[i] = proto.Step{Index: s.index, IsIndex: true}
+			continue
+		}
+		out[i] = proto.Step{Name: s.key}
+	}
+	return out
+}
+
+func (r *rule) applyRewrite(payload []byte, desc protoreflect.MessageDescriptor) ([]byte, error) {
 	switch r.rw {
 	case rwBody:
 		return append([]byte(nil), r.body...), nil
 	case rwHex:
 		return append([]byte(nil), r.hexBody...), nil
 	case rwSet:
+		if r.protocol == "grpc" {
+			if desc == nil {
+				return nil, fmt.Errorf("no schema")
+			}
+			ops := make([]proto.SetOp, len(r.sets))
+			for i, op := range r.sets {
+				ops[i] = proto.SetOp{Path: protoSteps(op.path), Value: op.value}
+			}
+			return proto.ApplySet(desc, payload, ops)
+		}
 		return applySet(payload, r.sets)
 	case rwReplace:
 		var out []byte

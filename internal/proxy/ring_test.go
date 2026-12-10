@@ -54,3 +54,43 @@ func TestRingPreviewBudget(t *testing.T) {
 		t.Fatalf("oldest index = %d", got[0].Index)
 	}
 }
+
+func TestRingStreamCountersSurviveEviction(t *testing.T) {
+	r := NewRing(2)
+	r.Open(1, "websocket", "/feed")
+	for i := 1; i <= 5; i++ {
+		dir := ClientToUpstream
+		if i%2 == 0 {
+			dir = UpstreamToClient
+		}
+		r.Add(Entry{
+			StreamID: 1,
+			Protocol: "websocket",
+			Dir:      dir,
+			Index:    uint64(i),
+			Route:    "/feed",
+			Rule:     "ws-third-504",
+			Preview:  []byte("x"),
+		})
+	}
+	snap := r.Snapshot()
+	if len(snap.Entries) != 2 || len(snap.Streams) != 1 {
+		t.Fatalf("entries=%d streams=%d", len(snap.Entries), len(snap.Streams))
+	}
+	st := snap.Streams[0]
+	if st.ID != 1 || st.Protocol != "websocket" || st.Route != "/feed" || st.ToUpstream != 3 || st.ToClient != 2 || st.LastRule != "ws-third-504" {
+		t.Fatalf("stream = %+v", st)
+	}
+}
+
+func TestRingDropsOldestStreamRow(t *testing.T) {
+	r := NewRing(4)
+	r.streamCap = 2
+	r.Open(1, "websocket", "/a")
+	r.Open(2, "websocket", "/b")
+	r.Open(3, "grpc", "/c")
+	snap := r.Snapshot()
+	if len(snap.Streams) != 2 || snap.Streams[0].ID != 2 || snap.Streams[1].ID != 3 {
+		t.Fatalf("streams = %+v", snap.Streams)
+	}
+}
