@@ -9,7 +9,6 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"github.com/SussyaPusya/wirecut/internal/proxy"
 )
@@ -19,13 +18,6 @@ const tickEvery = 200 * time.Millisecond
 const (
 	focusStreams = iota
 	focusMessages
-)
-
-// Attribute styles only. A hue on a row is noise next to the transcript.
-var (
-	titleStyle  = lipgloss.NewStyle().Bold(true)
-	cursorStyle = lipgloss.NewStyle().Reverse(true)
-	hintStyle   = lipgloss.NewStyle().Faint(true)
 )
 
 type tickMsg struct{}
@@ -108,7 +100,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m = m.moveTo(math.MaxInt)
 		case "enter", "right":
 			m = m.selectStream()
-		case "left", "esc":
+		case "left", "esc", "backspace":
 			m.focus = focusStreams
 		}
 		return m, nil
@@ -145,18 +137,6 @@ func (m Model) moveTo(i int) Model {
 		return m
 	}
 	return m.move(i - m.msgCursor)
-}
-
-func (m Model) page() int {
-	_, _, streamRows, msgRows := m.frame()
-	n := streamRows
-	if m.focus == focusMessages {
-		n = msgRows
-	}
-	if n < 1 {
-		return 1
-	}
-	return n
 }
 
 func (m Model) selectStream() Model {
