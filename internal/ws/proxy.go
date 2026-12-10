@@ -26,6 +26,10 @@ import (
 // ErrBind is returned when the listen address cannot be opened.
 var ErrBind = errors.New("bind")
 
+// AfterFunc handles one accepted WebSocket pair in place of the data relay.
+// Ping and pong stay inside the WebSocket library.
+type AfterFunc func(ctx context.Context, client, upstream *websocket.Conn, id uint64, route string)
+
 // Result is what remains accounted for after the listener stops.
 type Result struct {
 	Oversize    int64
@@ -34,7 +38,9 @@ type Result struct {
 	Started     bool
 }
 
-// Server is the WebSocket relay. TLS is not terminated here.
+// Server is the WebSocket relay.
+// TLS terminates the listener when set. UpstreamTLS dials the upstream with TLS.
+// Nil on either side is plaintext. WebSocket v1 stays HTTP/1.1 and does not offer h2.
 type Server struct {
 	Listen          string
 	Upstream        string
@@ -44,21 +50,33 @@ type Server struct {
 	MaxBufferBytes  int64
 	MaxStreams      int
 	InspectSlots    int
-	Print           bool
-	Grace           time.Duration
-	Logger          *slog.Logger
-	Stdout          io.Writer
-	Stderr          io.Writer
-	Engine          *rules.Engine
-	Clock           clock.Clock
+	// Inspect is the preview ring. Nil means Serve allocates one from InspectSlots.
+	// The relay writes the ring and never waits for a reader.
+	Inspect     *proxy.Ring
+	Print       bool
+	Grace       time.Duration
+	Logger      *slog.Logger
+	Stdout      io.Writer
+	Stderr      io.Writer
+	Engine      *rules.Engine
+	Clock       clock.Clock
+	TLS         *tls.Config
+	UpstreamTLS *tls.Config
+	// After, when set, handles the accepted pair instead of the data relay.
+	// WebSocket stays the transport: ping and pong are not delivered here.
+	// client and upstream are both set. The function returns when the pair ends.
+	// The caller owns rule counters and the exit log; this server does not log
+	// them again.
+	After AfterFunc
 
-	log      *slog.Logger
-	budget   *proxy.Budget
-	ring     *proxy.Ring
-	oversize atomic.Int64
-	streams  atomic.Uint64
-	gate     streamGate
-	outMu    sync.Mutex
+	log            *slog.Logger
+	upstreamClient *http.Client
+	budget         *proxy.Budget
+	ring           *proxy.Ring
+	oversize       atomic.Int64
+	streams        atomic.Uint64
+	gate           streamGate
+	outMu          sync.Mutex
 }
 
 type streamGate struct {
@@ -117,8 +135,29 @@ func (s *Server) normalize() error {
 	}
 	s.log = s.Logger
 	s.budget = proxy.NewBudget(s.MaxBufferBytes)
-	s.ring = proxy.NewRing(s.InspectSlots)
+	if s.Inspect != nil {
+		s.ring = s.Inspect
+	} else {
+		s.ring = proxy.NewRing(s.InspectSlots)
+	}
 	s.gate.max = s.MaxStreams
+	if s.UpstreamTLS != nil && s.Upstream != "" {
+		cfg := s.UpstreamTLS.Clone()
+		s.upstreamClient = &http.Client{
+			Transport: &http.Transport{
+				Proxy: nil,
+				DialContext: (&net.Dialer{
+					Timeout:   30 * time.Second,
+					KeepAlive: 30 * time.Second,
+				}).DialContext,
+				ForceAttemptHTTP2:     false,
+				TLSClientConfig:       cfg,
+				TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
+				IdleConnTimeout:       90 * time.Second,
+				ExpectContinueTimeout: time.Second,
+			},
+		}
+	}
 	return nil
 }
 
@@ -133,6 +172,10 @@ func (s *Server) Serve(ctx context.Context) (res Result, err error) {
 	if listenErr != nil {
 		return Result{}, fmt.Errorf("%w: %s: %v", ErrBind, s.Listen, listenErr)
 	}
+	var serveLn net.Listener = ln
+	if s.TLS != nil {
+		serveLn = tls.NewListener(ln, s.TLS)
+	}
 
 	if err = writeAddr(s.Stdout, ln.Addr().String()); err != nil {
 		_ = ln.Close()
@@ -140,12 +183,21 @@ func (s *Server) Serve(ctx context.Context) (res Result, err error) {
 	}
 	res.Started = true
 	defer func() {
+		if s.upstreamClient != nil {
+			if tr, ok := s.upstreamClient.Transport.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
+		}
 		res.Oversize = s.oversize.Load()
 		res.BufferBytes = s.budget.Used()
 		if s.Engine != nil {
 			res.Counts = s.Engine.Counts()
 		}
-		s.logExit()
+		// A transport callback keeps its own counters. Logging the unused
+		// relay budget here would report oversize as zero.
+		if s.After == nil {
+			s.logExit()
+		}
 	}()
 
 	httpSrv := &http.Server{
@@ -154,13 +206,14 @@ func (s *Server) Serve(ctx context.Context) (res Result, err error) {
 		}),
 		ReadHeaderTimeout: 30 * time.Second,
 		ErrorLog:          log.New(s.Stderr, "", 0),
-		// Empty map disables automatic HTTP/2. WebSocket v1 is HTTP/1.1 only.
+		// Empty map disables automatic HTTP/2. WebSocket v1 is HTTP/1.1 only,
+		// including when the listener is TLS. Do not speak h2.
 		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		err := httpSrv.Serve(ln)
+		err := httpSrv.Serve(serveLn)
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
 		}
@@ -238,11 +291,15 @@ func (s *Server) handle(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	}
 
 	upURL := s.upstreamURL(r)
-	up, resp, err := websocket.Dial(connCtx, upURL, &websocket.DialOptions{
+	upOpts := &websocket.DialOptions{
 		HTTPHeader:      forwardHeaders(r.Header),
 		Subprotocols:    offeredSubprotocols(r),
 		CompressionMode: websocket.CompressionDisabled,
-	})
+	}
+	if s.upstreamClient != nil {
+		upOpts.HTTPClient = s.upstreamClient
+	}
+	up, resp, err := websocket.Dial(connCtx, upURL, upOpts)
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()
 	}
@@ -267,11 +324,21 @@ func (s *Server) handle(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		return
 	}
 	defer client.CloseNow()
+	client.SetReadLimit(s.MaxMessageBytes)
+	up.SetReadLimit(s.MaxMessageBytes)
+	if s.After != nil {
+		s.After(connCtx, client, up, id, route)
+		return
+	}
 	relay(connCtx, client, up, s, id, route)
 }
 
 func (s *Server) upstreamURL(r *http.Request) string {
-	u := url.URL{Scheme: "ws", Host: s.Upstream}
+	scheme := "ws"
+	if s.UpstreamTLS != nil {
+		scheme = "wss"
+	}
+	u := url.URL{Scheme: scheme, Host: s.Upstream}
 	if s.UpstreamPath != "" {
 		path := s.UpstreamPath
 		if !strings.HasPrefix(path, "/") {
