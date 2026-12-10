@@ -140,15 +140,26 @@ wirecut ca path [-home dir]
 
 ## Архитектура
 
-Один процесс биндит один адрес и говорит на одном протоколе. `cmd/wirecut` обрабатывает SIGINT и SIGTERM. `internal/cli` разбирает флаги и запускает сервер выбранного протокола.
+wirecut стоит между клиентом и upstream. Первое совпадение в файле правил меняет сообщение.
 
-`internal/rules` читает YAML `version: 1` и выбирает первое совпавшее правило. Насос протокола выполняет это решение. Delay спит, пока сообщение стоит в голове очереди своего направления, поэтому более позднее сообщение того же направления ждёт за ним. Решение — forward, drop, rewrite, duplicate или close. У gRPC завершающее действие — трейлеры `grpc_status`. Правило может ещё inject одного сообщения. WebSocket ping и pong в эту очередь не входят. MQTT PINGREQ и подтверждения QoS пишутся, не дожидаясь задержанного PUBLISH.
+```
+                              rules.yaml
+                           первое совпадение
+                        delay   drop   rewrite
+                      duplicate   close   inject
+                           gRPC: grpc_status
+                                   |
+                                   v
++--------+                    +---------+                    +----------+
+| client |  <-------------->  | wirecut |  <-------------->  | upstream |
++--------+                    +---------+                    +----------+
+                              websocket | grpc
+                              mqtt | mqtt-ws
 
-`internal/ws` ретранслирует WebSocket по HTTP/1.1. С пустым `-upstream` клиент принимается, а несовпавшее клиентское сообщение отбрасывается. Ответить в этом режиме могут inject и close. `internal/grpcproxy` проксирует один RPC по HTTP/2: открытый текст h2c или ALPN `h2`, когда задан `-tls`. Индекс получает length-prefixed сообщение. `internal/mqtt` открывает второе соединение на `-upstream` и пишет неизменённый пакет исходными байтами. `-protocol mqtt` — этот splice по TCP, для MQTT 3.1.1 и MQTT 5. `-protocol mqtt-ws` — тот же кодек поверх WebSocket: одно бинарное сообщение, один управляющий пакет. QoS 2 уходит исходными байтами. `close` шлёт DISCONNECT сначала брокеру, затем клиенту. На MQTT 5 в этом DISCONNECT есть reason code.
-
-`internal/proxy` учитывает байты сообщений, слоты очереди и кольцо инспектора. `wirecut tui` читает это кольцо. Ретрансляция пишет в кольцо и идёт дальше. `internal/proto` компилирует `-proto` и `-descriptor-set` на старте для `-print=messages` и для `rewrite.set`. Пересылка идёт и без загруженной схемы. `internal/tlsx` хранит MITM CA в `ca.pem` и `ca.key` (права `0600`). Лист живёт 24 часа. Имя листа берётся из SNI или из `-advertise-name`, если клиент SNI не прислал.
-
-Стабильная поверхность — CLI. Тесты импортируют `internal/`.
+                              stdout  addr=  rule=
+                              stderr  logs, -print
+                              tui     inspector ring
+```
 
 ## Коды выхода
 

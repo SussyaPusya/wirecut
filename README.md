@@ -140,15 +140,26 @@ wirecut ca path [-home dir]
 
 ## Architecture
 
-One process binds one address and speaks one protocol. `cmd/wirecut` handles SIGINT and SIGTERM. `internal/cli` parses the flags and starts that protocol's server.
+wirecut sits between the client and the upstream. The first match in the rules file is what changes a message.
 
-`internal/rules` loads YAML `version: 1` and selects the first matching rule. The protocol pump applies the decision. Delay sleeps while that message is the head of its direction queue, so a later message in the same direction waits behind it. The decision is forward, drop, rewrite, duplicate, or close. On gRPC the ending action is `grpc_status` trailers. A rule may also inject one message. WebSocket ping and pong stay out of that queue. MQTT PINGREQ and QoS acknowledgements are written without waiting on a delayed PUBLISH.
+```
+                              rules.yaml
+                          first matching rule
+                        delay   drop   rewrite
+                      duplicate   close   inject
+                           gRPC: grpc_status
+                                   |
+                                   v
++--------+                    +---------+                    +----------+
+| client |  <-------------->  | wirecut |  <-------------->  | upstream |
++--------+                    +---------+                    +----------+
+                              websocket | grpc
+                              mqtt | mqtt-ws
 
-`internal/ws` relays WebSocket on HTTP/1.1. With an empty `-upstream` it accepts the client and drops an unmatched client message. Inject and close are the replies that stub can send. `internal/grpcproxy` proxies one RPC on HTTP/2: cleartext h2c, or ALPN `h2` when `-tls` is set. The indexed unit is a length-prefixed message. `internal/mqtt` opens a second connection to `-upstream` and writes an unchanged packet as the original bytes. `-protocol mqtt` is that splice on TCP, for MQTT 3.1.1 and MQTT 5. `-protocol mqtt-ws` is the same codec on WebSocket: one binary message, one control packet. QoS 2 is forwarded as the original bytes. `close` sends DISCONNECT to the broker first, then to the client. On MQTT 5 that DISCONNECT carries a reason code.
-
-`internal/proxy` accounts for message bytes, queue slots, and an inspector ring. `wirecut tui` reads the ring. The relay writes the ring and keeps moving. `internal/proto` compiles `-proto` and `-descriptor-set` at startup for `-print=messages` and for `rewrite.set`. Forwarding proceeds with no schema loaded. `internal/tlsx` stores the MITM CA as `ca.pem` and `ca.key` (mode `0600`). A leaf lasts 24 hours. The leaf name comes from SNI, or from `-advertise-name` when the client sends none.
-
-The stable surface is the CLI. Tests import `internal/`.
+                              stdout  addr=  rule=
+                              stderr  logs, -print
+                              tui     inspector ring
+```
 
 ## Exit codes
 
