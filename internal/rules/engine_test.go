@@ -2,12 +2,18 @@ package rules
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	gproto "google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/dynamicpb"
+
+	wireproto "github.com/SussyaPusya/wirecut/internal/proto"
 	"github.com/SussyaPusya/wirecut/internal/proxy"
 )
 
@@ -464,6 +470,87 @@ rules:
 	var none *Engine
 	if err := none.Expect(nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestGRPCRewriteSet(t *testing.T) {
+	reg, err := wireproto.Load(context.Background(), wireproto.Sources{
+		ProtoFiles: []string{filepath.Join("..", "..", "testdata", "proto", "events.proto")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc, ok := reg.Message("/demo.v1.Events/Watch", proxy.UpstreamToClient)
+	if !ok {
+		t.Fatal("no descriptor")
+	}
+	msg := dynamicpb.NewMessage(desc)
+	msg.Set(desc.Fields().ByName("name"), protoreflect.ValueOfString("lab"))
+	msg.Set(desc.Fields().ByName("temp"), protoreflect.ValueOfInt32(3))
+	body, err := gproto.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := mustParse(t, `
+version: 1
+rules:
+  - name: set-name
+    match:
+      protocol: grpc
+      direction: upstream_to_client
+      index: 1
+      json:
+        path: name
+        eq: lab
+    rewrite:
+      set:
+        - path: temp
+          value: 0
+        - path: payload.sensor
+          value: oven
+  - name: missing
+    match:
+      protocol: grpc
+      direction: upstream_to_client
+      index: 1
+    rewrite:
+      set:
+        - path: nope
+          value: 1
+`)
+	in := Input{
+		Protocol: "grpc",
+		MsgDesc:  desc,
+		Msg: proxy.Message{
+			StreamID: 1,
+			Dir:      proxy.UpstreamToClient,
+			Route:    "/demo.v1.Events/Watch",
+			Payload:  body,
+		},
+	}
+	d := e.Decide(in)
+	if d.Rule != "set-name" || d.Kind != KindRewrite || d.RewriteFailed || len(d.Payload) == 0 {
+		t.Fatalf("%+v", d)
+	}
+	got := dynamicpb.NewMessage(desc)
+	if err := gproto.Unmarshal(d.Payload, got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Get(desc.Fields().ByName("temp")).Int() != 0 {
+		t.Fatalf("temp = %d", got.Get(desc.Fields().ByName("temp")).Int())
+	}
+	sensor := got.Get(desc.Fields().ByName("payload")).Message().Get(desc.Fields().ByName("payload").Message().Fields().ByName("sensor")).String()
+	if sensor != "oven" || got.Get(desc.Fields().ByName("name")).String() != "lab" {
+		t.Fatalf("name=%s sensor=%s", got.Get(desc.Fields().ByName("name")).String(), sensor)
+	}
+
+	// A different stream has no descriptor: the original bytes stay and the counter grows.
+	bare := in
+	bare.Msg.StreamID = 2
+	bare.MsgDesc = nil
+	d = e.Decide(bare)
+	if !d.RewriteFailed || d.Payload != nil || e.RewriteErrors() != 1 {
+		t.Fatalf("%+v errors=%d", d, e.RewriteErrors())
 	}
 }
 

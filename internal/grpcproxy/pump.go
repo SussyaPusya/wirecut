@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/SussyaPusya/wirecut/internal/clock"
 	"github.com/SussyaPusya/wirecut/internal/proxy"
@@ -37,6 +38,10 @@ type call struct {
 	stub   bool
 	reqEnc string
 	upEnc  *compressBox
+
+	allowProto bool
+	reqDesc    protoreflect.MessageDescriptor
+	respDesc   protoreflect.MessageDescriptor
 
 	mu         sync.Mutex
 	hasStatus  bool
@@ -196,13 +201,17 @@ func (c *call) recv(stream interface{ RecvMsg(any) error }) (rawMessage, error) 
 }
 
 func (c *call) decide(dir proxy.Direction, index uint64, payload []byte) rules.Decision {
+	in := rules.Input{
+		Protocol: "grpc",
+		Msg:      c.message(dir, index, payload),
+	}
+	if c.allowProto {
+		in.MsgDesc = c.descFor(dir)
+	}
 	if c.engine == nil {
 		return rules.Decision{}
 	}
-	return c.engine.Decide(rules.Input{
-		Protocol: "grpc",
-		Msg:      c.message(dir, index, payload),
-	})
+	return c.engine.Decide(in)
 }
 
 func (c *call) message(dir proxy.Direction, index uint64, payload []byte) proxy.Message {
@@ -307,7 +316,7 @@ func (c *call) applyPrimary(it item) error {
 	msg := it.msg
 	switch {
 	case d.Matched && (d.Kind == rules.KindDrop || d.Kind == rules.KindStatus):
-		c.srv.observe(msg, d.Rule, d.Kind.String())
+		c.observe(msg, d.Rule, d.Kind.String())
 		return nil
 	}
 
@@ -334,11 +343,11 @@ func (c *call) applyPrimary(it item) error {
 		if !d.Matched {
 			action = "drop"
 		}
-		c.srv.observe(msg, rule, action)
+		c.observe(msg, rule, action)
 		c.srv.log.Info("dropped_no_upstream", "stream", msg.StreamID, "index", msg.Index, "bytes", len(it.msg.Payload))
 		return nil
 	}
-	c.srv.observe(msg, rule, action)
+	c.observe(msg, rule, action)
 	for i := 0; i < times; i++ {
 		if err := c.send(it.msg.Dir, payload); err != nil {
 			return err
@@ -357,7 +366,7 @@ func (c *call) observeDecision(msg proxy.Message, d rules.Decision, noUpstream b
 			action = "drop"
 		}
 	}
-	c.srv.observe(msg, rule, action)
+	c.observe(msg, rule, action)
 }
 
 func (c *call) deliverInject(dir proxy.Direction, inj *rules.Injection, closing bool) error {
@@ -380,7 +389,7 @@ func (c *call) writeInject(inj *rules.Injection) error {
 		Route:    c.route,
 		Payload:  inj.Payload,
 	}
-	c.srv.observe(msg, inj.Rule, "inject")
+	c.observe(msg, inj.Rule, "inject")
 	if inj.Dir == proxy.ClientToUpstream && c.up == nil {
 		c.srv.log.Info("dropped_no_upstream", "stream", c.id, "bytes", len(inj.Payload))
 		return nil

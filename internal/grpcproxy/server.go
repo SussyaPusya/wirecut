@@ -25,8 +25,11 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"google.golang.org/protobuf/reflect/protoreflect"
+
 	"github.com/SussyaPusya/wirecut/internal/clock"
 	"github.com/SussyaPusya/wirecut/internal/inspect"
+	"github.com/SussyaPusya/wirecut/internal/proto"
 	"github.com/SussyaPusya/wirecut/internal/proxy"
 	"github.com/SussyaPusya/wirecut/internal/rules"
 )
@@ -43,8 +46,8 @@ type Result struct {
 }
 
 // Server is the gRPC proxy. One bidi pump serves unary, client-stream,
-// server-stream, and bidi RPCs. The codec name is proto and it does not
-// decode the payload.
+// server-stream, and bidi RPCs. The codec name is proto and it forwards
+// the original bytes. Schemas are used for the inspector and for rewrite.set.
 type Server struct {
 	Listen          string
 	Upstream        string
@@ -60,6 +63,10 @@ type Server struct {
 	Stderr          io.Writer
 	Engine          *rules.Engine
 	Clock           clock.Clock
+	// Schemas are descriptor sets and .proto files compiled at startup.
+	Schemas *proto.Registry
+	// Reflect asks upstream Server Reflection for methods missing from Schemas.
+	Reflect bool
 
 	log      *slog.Logger
 	budget   *proxy.Budget
@@ -70,6 +77,7 @@ type Server struct {
 	conn     *grpc.ClientConn
 	gs       *grpc.Server
 	gate     streamGate
+	schemas  *proto.Resolver
 }
 
 // streamGate rejects a new RPC once MaxStreams are open.
@@ -164,6 +172,13 @@ func (s *Server) Serve(ctx context.Context) (res Result, err error) {
 		}
 		defer s.conn.Close()
 	}
+	var reflectConn grpc.ClientConnInterface
+	if s.Reflect && s.conn != nil {
+		reflectConn = s.conn
+	}
+	if s.Schemas != nil || reflectConn != nil {
+		s.schemas = proto.NewResolver(s.Schemas, reflectConn, s.Upstream, s.log)
+	}
 
 	if err = writeAddr(s.Stdout, ln.Addr().String()); err != nil {
 		_ = ln.Close()
@@ -256,6 +271,13 @@ func (s *Server) handle(_ any, ss grpc.ServerStream) error {
 		stub:   s.conn == nil,
 		reqEnc: compressFrom(ss.Context()),
 	}
+	ct := requestContentType(ss.Context())
+	c.allowProto = protoContent(ct)
+	if ct != "" && !c.allowProto {
+		s.log.Info("unexpected_content_type", "stream", c.id, "content_type", ct)
+	} else {
+		c.prepareSchema()
+	}
 	if !c.stub {
 		md, _ := metadata.FromIncomingContext(ss.Context())
 		// The box is filled by the client stats handler when upstream headers arrive.
@@ -294,7 +316,10 @@ func (s *Server) clock() clock.Clock {
 	return clock.Real{}
 }
 
-func (s *Server) observe(msg proxy.Message, rule, action string) {
+func (s *Server) observe(msg proxy.Message, rule, action string, preview []byte, decodeError string) {
+	if preview == nil {
+		preview = msg.Payload
+	}
 	if s.ring != nil {
 		s.ring.Add(proxy.Entry{
 			StreamID: msg.StreamID,
@@ -304,16 +329,74 @@ func (s *Server) observe(msg proxy.Message, rule, action string) {
 			Bytes:    len(msg.Payload),
 			Rule:     rule,
 			Action:   action,
-			Preview:  msg.Payload,
+			Preview:  preview,
 		})
 	}
 	if !s.Print || s.Stderr == nil {
 		return
 	}
-	line := inspect.Line(msg.StreamID, msg.Dir.String(), msg.Index, msg.Route, len(msg.Payload), rule, action, msg.Payload)
+	line := inspect.LineDecoded(msg.StreamID, msg.Dir.String(), msg.Index, msg.Route, len(msg.Payload), rule, action, preview, decodeError)
 	s.outMu.Lock()
 	fmt.Fprintln(s.Stderr, line)
 	s.outMu.Unlock()
+}
+
+func requestContentType(ctx context.Context) string {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return ""
+	}
+	vals := md.Get("content-type")
+	if len(vals) == 0 {
+		return ""
+	}
+	return vals[0]
+}
+
+func protoContent(ct string) bool {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = strings.TrimSpace(ct[:i])
+	}
+	if ct == "" {
+		return true
+	}
+	return ct == "application/grpc" || ct == "application/grpc+proto"
+}
+
+func (c *call) prepareSchema() {
+	if c.srv.schemas == nil {
+		return
+	}
+	c.reqDesc, _ = c.srv.schemas.Message(c.ctx, c.route, proxy.ClientToUpstream)
+	c.respDesc, _ = c.srv.schemas.Message(c.ctx, c.route, proxy.UpstreamToClient)
+}
+
+func (c *call) descFor(dir proxy.Direction) protoreflect.MessageDescriptor {
+	if dir == proxy.ClientToUpstream {
+		return c.reqDesc
+	}
+	return c.respDesc
+}
+
+func (c *call) previewOf(msg proxy.Message) (preview []byte, decodeError string) {
+	if !c.allowProto {
+		return msg.Payload, ""
+	}
+	desc := c.descFor(msg.Dir)
+	if desc == nil {
+		return inspect.HexPreview(msg.Payload), inspect.DecodeNoSchema
+	}
+	text, err := proto.Preview(desc, msg.Payload)
+	if err != nil {
+		return inspect.HexPreview(msg.Payload), inspect.DecodeUnmarshal
+	}
+	return []byte(text), ""
+}
+
+func (c *call) observe(msg proxy.Message, rule, action string) {
+	preview, decodeError := c.previewOf(msg)
+	c.srv.observe(msg, rule, action, preview, decodeError)
 }
 
 func dialTarget(addr string) string {

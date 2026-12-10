@@ -1,5 +1,15 @@
 // Package cli parses the wirecut command line.
 // gRPC listens with HTTP/2 cleartext (h2c). MQTT, TLS interception, and the TUI are not in this slice.
+//
+// Protobuf schemas are optional and are not on the forwarding path:
+//
+//	-descriptor-set file   FileDescriptorSet (protoc -o or buf build -o); repeatable
+//	-proto file|dir        .proto file or directory, compiled with protocompile at startup; repeatable
+//	-proto-path dir        import root for -proto; repeatable
+//	-reflect               gRPC Server Reflection for methods missing from the files, 2s timeout
+//
+// A schema that fails to load is exit 2. Reflection being off or unavailable is not an error.
+// rewrite.set is the only action that may replace forwarded protobuf bytes.
 package cli
 
 import (
@@ -17,6 +27,7 @@ import (
 	"time"
 
 	"github.com/SussyaPusya/wirecut/internal/grpcproxy"
+	"github.com/SussyaPusya/wirecut/internal/proto"
 	"github.com/SussyaPusya/wirecut/internal/proxy"
 	"github.com/SussyaPusya/wirecut/internal/rules"
 	"github.com/SussyaPusya/wirecut/internal/ws"
@@ -106,10 +117,17 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	tlsMode := fs.String("tls", "off", "off (tls interception is not in this slice)")
 	var ruleFiles stringList
 	fs.Var(&ruleFiles, "rules", "rules file; repeat to concatenate in order")
+	var descriptorSets stringList
+	fs.Var(&descriptorSets, "descriptor-set", "FileDescriptorSet file; repeatable; compiled at startup")
+	var protoFiles stringList
+	fs.Var(&protoFiles, "proto", "proto file or directory; repeatable; compiled at startup, not with protoc")
+	var protoPaths stringList
+	fs.Var(&protoPaths, "proto-path", "import path for -proto files; repeatable")
+	reflectSchema := fs.Bool("reflect", false, "fill missing gRPC methods from Server Reflection (2s timeout, cached for the process)")
 	var expect expectFlags
 	fs.Var(&expect, "expect", "name=count checked on exit after SIGINT or SIGTERM; repeatable")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: wirecut proxy -listen host:port -protocol websocket|grpc [-upstream host:port] [-rules file.yaml] [-expect name=count]")
+		fmt.Fprintln(stderr, "usage: wirecut proxy -listen host:port -protocol websocket|grpc [-upstream host:port] [-rules file.yaml] [-proto file|dir] [-descriptor-set file] [-reflect] [-expect name=count]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -186,6 +204,19 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintln(stderr, err.Error())
 		return ExitUsage
 	}
+	var schemas *proto.Registry
+	if len(descriptorSets) > 0 || len(protoFiles) > 0 {
+		var lerr error
+		schemas, lerr = proto.Load(ctx, proto.Sources{
+			DescriptorSets: []string(descriptorSets),
+			ProtoFiles:     []string(protoFiles),
+			ProtoPaths:     []string(protoPaths),
+		})
+		if lerr != nil {
+			fmt.Fprintln(stderr, lerr.Error())
+			return ExitUsage
+		}
+	}
 
 	var handler slog.Handler
 	opts := &slog.HandlerOptions{Level: slog.LevelInfo}
@@ -211,6 +242,8 @@ func proxyCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		stdout:       stdout,
 		stderr:       stderr,
 		engine:       eng,
+		schemas:      schemas,
+		reflect:      *reflectSchema,
 	})
 	if started {
 		if werr := writeCounts(stdout, counts); werr != nil && err == nil {
@@ -250,6 +283,8 @@ type proxyOpts struct {
 	stdout       io.Writer
 	stderr       io.Writer
 	engine       *rules.Engine
+	schemas      *proto.Registry
+	reflect      bool
 }
 
 func serveProxy(ctx context.Context, protocol string, o proxyOpts) (bool, []rules.Count, int64, error) {
@@ -269,6 +304,8 @@ func serveProxy(ctx context.Context, protocol string, o proxyOpts) (bool, []rule
 			Stdout:          o.stdout,
 			Stderr:          o.stderr,
 			Engine:          o.engine,
+			Schemas:         o.schemas,
+			Reflect:         o.reflect,
 		}).Serve(ctx)
 		return res.Started, res.Counts, res.Oversize, err
 	default:

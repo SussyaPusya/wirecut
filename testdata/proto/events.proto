@@ -1,0 +1,39 @@
+syntax = "proto3";
+
+package demo.v1;
+
+// Events is a small server-stream used to exercise protobuf decode.
+// The descriptor is not checked in; tests compile this file with protocompile.
+service Events {
+  rpc Watch(WatchRequest) returns (stream Event);
+  rpc Get(GetRequest) returns (Event);
+}
+
+message WatchRequest {}
+
+message GetRequest {
+  string name = 1;
+}
+
+message Event {
+  string name = 1;
+  int32 temp = 2;
+  bool on = 3;
+  Payload payload = 4;
+  repeated Item items = 5;
+  Kind kind = 6;
+  map<string, string> labels = 7;
+}
+
+message Payload {
+  string sensor = 1;
+}
+
+message Item {
+  int32 id = 1;
+}
+
+enum Kind {
+  KIND_UNSPECIFIED = 0;
+  KIND_HOT = 1;
+}

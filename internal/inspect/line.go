@@ -1,13 +1,45 @@
 package inspect
 
-import "fmt"
+import (
+	"encoding/hex"
+	"fmt"
+)
 
 // PrintPreview is the maximum preview width on a -print=messages line.
 const PrintPreview = 120
 
+// HexPreviewBytes is how much of an undecoded payload is shown as hex.
+const HexPreviewBytes = 256
+
+// Decode marks printed when a protobuf body cannot be shown as protojson.
+const (
+	DecodeNoSchema  = "no_schema"
+	DecodeUnmarshal = "unmarshal"
+)
+
+// HexPreview is the lowercase hex of the first 256 bytes.
+func HexPreview(b []byte) []byte {
+	if len(b) > HexPreviewBytes {
+		b = b[:HexPreviewBytes]
+	}
+	dst := make([]byte, hex.EncodedLen(len(b)))
+	hex.Encode(dst, b)
+	return dst
+}
+
 // Line formats one inspector record for stderr.
 // Quotes and newlines in the preview are escaped so the record stays one line.
 func Line(streamID uint64, dir string, index uint64, route string, n int, rule, action string, preview []byte) string {
+	return line(streamID, dir, index, route, n, rule, action, preview, "")
+}
+
+// LineDecoded is Line with an optional decode_error mark.
+// An empty decodeError leaves the record unchanged.
+func LineDecoded(streamID uint64, dir string, index uint64, route string, n int, rule, action string, preview []byte, decodeError string) string {
+	return line(streamID, dir, index, route, n, rule, action, preview, decodeError)
+}
+
+func line(streamID uint64, dir string, index uint64, route string, n int, rule, action string, preview []byte, decodeError string) string {
 	if rule == "" {
 		rule = "-"
 	}
@@ -17,6 +49,10 @@ func Line(streamID uint64, dir string, index uint64, route string, n int, rule, 
 	if len(preview) > PrintPreview {
 		preview = preview[:PrintPreview]
 	}
-	return fmt.Sprintf("stream=%d dir=%s index=%d route=%s bytes=%d rule=%s action=%s preview=%q",
+	base := fmt.Sprintf("stream=%d dir=%s index=%d route=%s bytes=%d rule=%s action=%s preview=%q",
 		streamID, dir, index, route, n, rule, action, string(preview))
+	if decodeError == "" {
+		return base
+	}
+	return base + " decode_error=" + decodeError
 }

@@ -112,6 +112,33 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+func TestProtoFlags(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var out, errBuf bytes.Buffer
+	code := Execute(ctx, []string{
+		"proxy", "-listen", "127.0.0.1:0", "-protocol", "grpc",
+		"-proto", filepath.Join("..", "..", "testdata", "proto", "missing.proto"),
+	}, &out, &errBuf)
+	if code != ExitUsage || out.Len() != 0 || !strings.Contains(errBuf.String(), "proto") {
+		t.Fatalf("code = %d stdout=%q stderr=%s", code, out.String(), errBuf.String())
+	}
+
+	bad := filepath.Join(t.TempDir(), "bad.fds")
+	if err := os.WriteFile(bad, []byte("not a descriptor"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = Execute(ctx, []string{
+		"proxy", "-listen", "127.0.0.1:0", "-protocol", "grpc",
+		"-descriptor-set", bad,
+	}, &out, &errBuf)
+	if code != ExitUsage || out.Len() != 0 {
+		t.Fatalf("code = %d stdout=%q stderr=%s", code, out.String(), errBuf.String())
+	}
+}
+
 func TestProxyRulesBeforeBind(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
