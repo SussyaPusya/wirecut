@@ -122,16 +122,17 @@ func TestMessagesMoveWithoutAKey(t *testing.T) {
 	m := New(ring, "websocket", addr, nil)
 	m = step(m, teaWindow())
 	m = step(m, tea.KeyMsg{Type: tea.KeyEnter})
-	view := m.View()
+	view := plain(m.View())
 	for _, want := range []string{
-		"id=1 protocol=websocket route=/feed",
-		"c2u=2",
-		"u2c=2",
-		`preview={"a":1}`,
-		"preview=ff00",
+		"websocket",
+		"/feed",
+		"c2u 2",
+		"u2c 2",
+		`{"a":1}`,
+		"ff00",
 		"decode_error=unmarshal",
-		"dir=client_to_upstream",
-		"dir=upstream_to_client",
+		"client_to_upstream",
+		"upstream_to_client",
 	} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("missing %s in\n%s", want, view)

@@ -5,8 +5,7 @@
 package tui
 
 import (
-	"fmt"
-	"strings"
+	"math"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -22,6 +21,7 @@ const (
 	focusMessages
 )
 
+// Attribute styles only. A hue on a row is noise next to the transcript.
 var (
 	titleStyle  = lipgloss.NewStyle().Bold(true)
 	cursorStyle = lipgloss.NewStyle().Reverse(true)
@@ -98,6 +98,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m = m.move(1)
 		case "k", "up":
 			m = m.move(-1)
+		case "pgdown", "ctrl+d":
+			m = m.move(m.page())
+		case "pgup", "ctrl+u":
+			m = m.move(-m.page())
+		case "home", "g":
+			m = m.moveTo(0)
+		case "end", "G":
+			m = m.moveTo(math.MaxInt)
 		case "enter", "right":
 			m = m.selectStream()
 		case "left", "esc":
@@ -127,15 +135,43 @@ func (m Model) move(d int) Model {
 	return m
 }
 
+func (m Model) moveTo(i int) Model {
+	if m.focus == focusStreams {
+		n := len(m.snap.Streams)
+		if n == 0 {
+			return m
+		}
+		m.streamCursor = clamp(i, 0, n-1)
+		return m
+	}
+	return m.move(i - m.msgCursor)
+}
+
+func (m Model) page() int {
+	_, _, streamRows, msgRows := m.frame()
+	n := streamRows
+	if m.focus == focusMessages {
+		n = msgRows
+	}
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
 func (m Model) selectStream() Model {
 	if m.focus != focusStreams || len(m.snap.Streams) == 0 {
 		return m
 	}
 	m.streamCursor = clamp(m.streamCursor, 0, len(m.snap.Streams)-1)
-	m.selected = m.snap.Streams[m.streamCursor].ID
+	id := m.snap.Streams[m.streamCursor].ID
+	same := m.selectedOK && m.selected == id
+	m.selected = id
 	m.selectedOK = true
 	m.focus = focusMessages
-	m.follow = true
+	if !same {
+		m.follow = true
+	}
 	return m.placeCursor()
 }
 
@@ -169,132 +205,6 @@ func (m Model) messages() []proxy.Entry {
 		}
 	}
 	return out
-}
-
-func (m Model) View() string {
-	var b strings.Builder
-	head := fmt.Sprintf("wirecut  %s  %s", m.protocol, m.addr)
-	b.WriteString(titleStyle.Render(head))
-	b.WriteByte('\n')
-	b.WriteString(m.renderStreams())
-	b.WriteByte('\n')
-	b.WriteString(m.renderMessages())
-	b.WriteByte('\n')
-	b.WriteString(hintStyle.Render("j/k or arrows move    enter selects    q quits"))
-	b.WriteByte('\n')
-	b.WriteString("Messages keep moving. YAML rules are the only way to change them.")
-	b.WriteByte('\n')
-	return b.String()
-}
-
-func (m Model) renderStreams() string {
-	var b strings.Builder
-	b.WriteString("streams\n")
-	if len(m.snap.Streams) == 0 {
-		b.WriteString("  (none)\n")
-		return b.String()
-	}
-	rows := m.snap.Streams
-	start, end := visible(len(rows), m.streamCursor, m.pane(len(rows)))
-	for i := start; i < end; i++ {
-		st := rows[i]
-		rule := st.LastRule
-		if rule == "" {
-			rule = "-"
-		}
-		protocol := st.Protocol
-		if protocol == "" {
-			protocol = m.protocol
-		}
-		route := st.Route
-		if route == "" {
-			route = "-"
-		}
-		line := fmt.Sprintf("id=%d protocol=%s route=%s c2u=%d u2c=%d rule=%s",
-			st.ID, protocol, route, st.ToUpstream, st.ToClient, rule)
-		mark := "  "
-		if m.selectedOK && st.ID == m.selected && m.focus != focusStreams {
-			mark = "* "
-		}
-		if i == m.streamCursor && m.focus == focusStreams {
-			mark = "> "
-			line = cursorStyle.Render(line)
-		}
-		b.WriteString(mark)
-		b.WriteString(clip(line, m.width-2))
-		b.WriteByte('\n')
-	}
-	return b.String()
-}
-
-func (m Model) renderMessages() string {
-	var b strings.Builder
-	if !m.selectedOK {
-		b.WriteString("messages\n")
-		b.WriteString("  enter selects a stream\n")
-		return b.String()
-	}
-	msgs := m.messages()
-	fmt.Fprintf(&b, "messages  stream=%d\n", m.selected)
-	if len(msgs) == 0 {
-		b.WriteString("  (no messages yet)\n")
-		return b.String()
-	}
-	start, end := visible(len(msgs), m.msgCursor, m.pane(len(msgs)))
-	for i := start; i < end; i++ {
-		line := messageLine(msgs[i])
-		mark := "  "
-		if i == m.msgCursor && m.focus == focusMessages {
-			mark = "> "
-			line = cursorStyle.Render(line)
-		}
-		b.WriteString(mark)
-		b.WriteString(clip(line, m.width-2))
-		b.WriteByte('\n')
-	}
-	return b.String()
-}
-
-func messageLine(e proxy.Entry) string {
-	rule := e.Rule
-	if rule == "" {
-		rule = "-"
-	}
-	action := e.Action
-	if action == "" {
-		action = "forward"
-	}
-	route := e.Route
-	if e.Topic != "" {
-		route = e.Topic
-	}
-	if route == "" {
-		route = "-"
-	}
-	line := fmt.Sprintf("index=%d dir=%s route=%s bytes=%d rule=%s action=%s",
-		e.Index, e.Dir, route, e.Bytes, rule, action)
-	if e.HasQoS {
-		line += fmt.Sprintf(" qos=%d", e.QoS)
-	}
-	if e.Topic != "" && e.Topic != e.Route {
-		line += " topic=" + e.Topic
-	}
-	line += " preview=" + oneLine(e.Preview)
-	if e.DecodeError != "" {
-		line += " decode_error=" + e.DecodeError
-	}
-	return line
-}
-
-func (m Model) pane(rows int) int {
-	if m.height <= 0 {
-		return rows
-	}
-	h := m.height/2 - 3
-	if h < 1 {
-		return 1
-	}
-	return h
 }
 
 func visible(n, cursor, height int) (start, end int) {
@@ -331,11 +241,6 @@ func visible(n, cursor, height int) (start, end int) {
 		}
 	}
 	return start, end
-}
-
-func oneLine(b []byte) string {
-	s := strings.ReplaceAll(string(b), "\r", `\r`)
-	return strings.ReplaceAll(s, "\n", `\n`)
 }
 
 func clip(s string, n int) string {
