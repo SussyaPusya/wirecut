@@ -130,9 +130,9 @@ func TestMessagesMoveWithoutAKey(t *testing.T) {
 		"u2c 2",
 		`{"a":1}`,
 		"ff00",
-		"decode_error=unmarshal",
-		"client_to_upstream",
-		"upstream_to_client",
+		"error unmarshal",
+		"c2u",
+		"u2c",
 	} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("missing %s in\n%s", want, view)

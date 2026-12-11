@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -10,6 +11,14 @@ import (
 
 	"github.com/SussyaPusya/wirecut/internal/proxy"
 )
+
+func TestMain(m *testing.M) {
+	// This environment sets NO_COLOR, which would hide the palette.
+	// The inspector still colors a real terminal; tests force the same path.
+	os.Unsetenv("NO_COLOR")
+	os.Setenv("CLICOLOR_FORCE", "1")
+	os.Exit(m.Run())
+}
 
 func TestModelSelectsStreamMessages(t *testing.T) {
 	ring := proxy.NewRing(8)
@@ -41,7 +50,7 @@ func TestModelSelectsStreamMessages(t *testing.T) {
 	m = step(m, key("j"))
 	m = step(m, tea.KeyMsg{Type: tea.KeyEnter})
 	view = plain(m.View())
-	if !strings.Contains(view, "stream 2") || !hasLine(view, `3\s+upstream_to_client\s+/echo\s+ws-third-504\s+close\s+4\s+hold`) {
+	if !strings.Contains(view, "stream 2") || !hasLine(view, `u2c\s+#3\s+4 B\s+close · ws-third-504\s+/echo\s+hold`) {
 		t.Fatalf("selected messages:\n%s", view)
 	}
 	if strings.Contains(view, `{"a":1}`) {
@@ -54,7 +63,7 @@ func TestModelSelectsStreamMessages(t *testing.T) {
 	})
 	m = step(m, tickMsg{})
 	view = plain(m.View())
-	if !hasLine(view, `4\s+upstream_to_client\s+/echo\s+-\s+forward\s+3\s+new`) {
+	if !hasLine(view, `u2c\s+#4\s+3 B\s+forward\s+/echo\s+new`) {
 		t.Fatalf("tick did not show the next message:\n%s", view)
 	}
 	if !strings.Contains(view, "u2c 2") {
@@ -81,17 +90,17 @@ func TestModelMQTTRow(t *testing.T) {
 	for _, want := range []string{
 		"mqtt",
 		"lab/state",
-		"client_to_upstream",
+		"c2u",
 		"mqtt-third-504",
 		"drop",
-		"qos=1",
+		"qos 1",
 		`{"e":1}`,
 	} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("missing %s in\n%s", want, view)
 		}
 	}
-	if !hasLine(view, `client_to_upstream\s+lab/state qos=1\s+mqtt-third-504\s+drop`) {
+	if !hasLine(view, `c2u\s+#1\s+2 B\s+drop · mqtt-third-504\s+qos 1\s+lab/state\s+\{"e":1\}`) {
 		t.Fatalf("mqtt row:\n%s", view)
 	}
 }
@@ -109,6 +118,11 @@ func TestArrowsMoveTheStreamList(t *testing.T) {
 	m = step(m, tea.KeyMsg{Type: tea.KeyLeft})
 	if m.focus != focusStreams {
 		t.Fatal("left did not return to the stream list")
+	}
+	m = step(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m = step(m, tea.KeyMsg{Type: tea.KeyCtrlQuestionMark}) // backspace
+	if m.focus != focusStreams {
+		t.Fatal("backspace did not return to the stream list")
 	}
 }
 
@@ -137,8 +151,11 @@ func TestSmallTerminalStaysReadable(t *testing.T) {
 	if !strings.Contains(lines[0], "websocket") {
 		t.Fatalf("title: %q", lines[0])
 	}
-	if !hasLine(view, `3\s+c2u\s+/feed\s+ws-third-504\s+hold`) {
+	if !strings.Contains(view, "/feed") || !hasLine(view, `c2u\s+#3\s+.*ws-third-504.*hold`) {
 		t.Fatalf("message row lost a field:\n%s", view)
+	}
+	if !strings.Contains(view, "tape") {
+		t.Fatalf("tape is not open:\n%s", view)
 	}
 	if strings.Count(view, "q quit") != 1 {
 		t.Fatalf("help should be one line:\n%s", view)
@@ -149,8 +166,8 @@ func TestSmallTerminalStaysReadable(t *testing.T) {
 	if strings.Contains(view, "Messages keep moving") {
 		t.Fatalf("help turned into a manual:\n%s", view)
 	}
-	if strings.ContainsAny(view, "┌┐└┘│╭╮╯╰") {
-		t.Fatalf("boxed fields:\n%s", view)
+	if strings.Count(view, "╭") < 1 {
+		t.Fatalf("tape has no frame:\n%s", view)
 	}
 }
 
@@ -184,6 +201,145 @@ func TestLinesFitTheTerminal(t *testing.T) {
 	}
 }
 
+func TestIdleScreenWaitsForAClient(t *testing.T) {
+	m := New(nil, "websocket", "127.0.0.1:8080", nil)
+	const width, height = 80, 24
+	m = step(m, tea.WindowSizeMsg{Width: width, Height: height})
+	raw := m.View()
+	view := plain(raw)
+	for _, want := range []string{
+		"wirecut",
+		"listening",
+		"websocket",
+		"127.0.0.1:8080",
+		"waiting for a client",
+		"Listening for websocket on 127.0.0.1:8080.",
+		"no stream selected",
+		"q quit",
+	} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("missing %s\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "\nnone\n") || strings.Contains(view, "  none") {
+		t.Fatalf("blank table:\n%s", view)
+	}
+	if strings.Contains(view, "j/k") || strings.Contains(view, "enter open") {
+		t.Fatalf("idle footer lists keys that do nothing:\n%s", view)
+	}
+	assertFrame(t, raw, width, height)
+}
+
+func TestFooterFollowsTheScreen(t *testing.T) {
+	ring := proxy.NewRing(4)
+	ring.Open(1, "websocket", "/feed")
+	ring.Open(2, "websocket", "/echo")
+	m := New(ring, "websocket", "127.0.0.1:9", nil)
+	m = step(m, tea.WindowSizeMsg{Width: 100, Height: 30})
+	view := plain(m.View())
+	if !strings.Contains(view, "enter open") || !strings.Contains(view, "j/k move") {
+		t.Fatalf("stream footer:\n%s", view)
+	}
+	if strings.Contains(view, "left back") {
+		t.Fatalf("stream footer offers back:\n%s", view)
+	}
+	m = step(m, tea.KeyMsg{Type: tea.KeyEnter})
+	view = plain(m.View())
+	if !strings.Contains(view, "left back") || !strings.Contains(view, "q quit") {
+		t.Fatalf("tape footer:\n%s", view)
+	}
+	if strings.Contains(view, "enter open") {
+		t.Fatalf("tape footer still offers open:\n%s", view)
+	}
+}
+
+func TestLongPreviewIsCut(t *testing.T) {
+	long := strings.Repeat("abcdef", 30)
+	ring := proxy.NewRing(4)
+	ring.Add(proxy.Entry{
+		StreamID: 1, Protocol: "websocket", Dir: proxy.ClientToUpstream,
+		Index: 1, Route: "/feed", Bytes: len(long), Preview: []byte(long),
+	})
+	m := New(ring, "websocket", "127.0.0.1:9", nil)
+	m = step(m, tea.WindowSizeMsg{Width: 120, Height: 30})
+	m = step(m, tea.KeyMsg{Type: tea.KeyEnter})
+	view := plain(m.View())
+	if strings.Contains(view, long) {
+		t.Fatal("full preview shown")
+	}
+	if !strings.Contains(view, "…") || !strings.Contains(view, "abcdef") {
+		t.Fatalf("preview:\n%s", view)
+	}
+}
+
+func TestSemanticColors(t *testing.T) {
+	ring := proxy.NewRing(4)
+	ring.Open(1, "websocket", "/feed")
+	ring.Add(proxy.Entry{
+		StreamID: 1, Protocol: "websocket", Dir: proxy.UpstreamToClient, Index: 2,
+		Route: "/feed", Bytes: 4, Rule: "ws-third-504", Action: "close",
+		Preview: []byte("hold"), DecodeError: "unmarshal",
+	})
+	m := New(ring, "websocket", "127.0.0.1:9", nil)
+	m = step(m, tea.WindowSizeMsg{Width: 100, Height: 28})
+	list := m.View()
+	row := rawLine(list, "ws-third-504")
+	if !colored(row, "46m", "46;", "48;2;47;85;92") {
+		t.Fatalf("selected row has no background:\n%s", row)
+	}
+	if !colored(row, "33m", "33;", "38;2;224;176;96") {
+		t.Fatalf("rule hit has no color:\n%s", row)
+	}
+	if !colored(row, "92m", "92;", "38;2;157;204;176") || !colored(row, "94m", "94;", "38;2;142;180;212") {
+		t.Fatalf("direction counts have no color:\n%s", row)
+	}
+	m = step(m, tea.KeyMsg{Type: tea.KeyEnter})
+	tape := m.View()
+	msg := rawLine(tape, "unmarshal")
+	if !colored(msg, "94m", "94;", "38;2;142;180;212") {
+		t.Fatalf("direction has no color:\n%s", msg)
+	}
+	if !colored(msg, "91m", "91;", "38;2;224;144;144") {
+		t.Fatalf("error has no color:\n%s", msg)
+	}
+	if !colored(msg, "33m", "33;", "38;2;224;176;96") {
+		t.Fatalf("tape rule has no color:\n%s", msg)
+	}
+}
+
+func rawLine(view, needle string) string {
+	plains := strings.Split(plain(view), "\n")
+	raws := strings.Split(view, "\n")
+	for i, line := range plains {
+		if strings.Contains(line, needle) && i < len(raws) {
+			return raws[i]
+		}
+	}
+	return view
+}
+
+func colored(view string, needles ...string) bool {
+	for _, n := range needles {
+		if strings.Contains(view, n) {
+			return true
+		}
+	}
+	return false
+}
+
+func assertFrame(t *testing.T, raw string, width, height int) {
+	t.Helper()
+	lines := strings.Split(plain(raw), "\n")
+	if len(lines) != height {
+		t.Fatalf("lines = %d, want %d\n%s", len(lines), height, plain(raw))
+	}
+	for i, line := range lines {
+		if n := runeLen(line); n != width {
+			t.Fatalf("line %d width %d, want %d: %q", i, n, width, line)
+		}
+	}
+}
+
 func TestMessageTapeScrolls(t *testing.T) {
 	ring := proxy.NewRing(64)
 	ring.Open(1, "websocket", "/feed")
@@ -200,7 +356,7 @@ func TestMessageTapeScrolls(t *testing.T) {
 	if !strings.Contains(view, "m-30") || strings.Contains(view, "m-01") {
 		t.Fatalf("tail window:\n%s", view)
 	}
-	if !strings.Contains(view, "tail") {
+	if !strings.Contains(view, "following") {
 		t.Fatalf("follow marker missing:\n%s", view)
 	}
 
@@ -209,7 +365,7 @@ func TestMessageTapeScrolls(t *testing.T) {
 	if !strings.Contains(view, "m-01") || strings.Contains(view, "m-30") {
 		t.Fatalf("top window:\n%s", view)
 	}
-	if strings.Contains(view, "tail") {
+	if strings.Contains(view, "following") {
 		t.Fatalf("still pinned after leaving the end:\n%s", view)
 	}
 	top := m.msgCursor

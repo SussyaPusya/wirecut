@@ -4,66 +4,348 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/charmbracelet/lipgloss"
+
 	"github.com/SussyaPusya/wirecut/internal/proxy"
 )
 
 // View is one snapshot of the inspector ring.
-// Streams, the selected stream, and that stream's messages are rows of
-// previews. The view does not hold the relay payload and it does not edit one.
+// The screen is a listening header, a stream list, and the selected tape.
+// Keys move that view. They do not hold a payload and they do not edit one.
 func (m Model) View() string {
-	w := m.width
-	if w <= 0 {
-		w = 80
+	w := m.termWidth()
+	lines := m.render(w)
+	if m.height > 0 && len(lines) > m.height {
+		lines = fitHeight(lines, m.height)
 	}
-	streamHead, msgHead, streamRows, msgRows := m.frame()
-	lines := make([]string, 0, 8+streamRows+msgRows)
-	lines = append(lines, titleStyle.Render(clip(m.title(), w)))
-
-	if streamHead || streamRows > 0 {
-		cols := measureStreams(m.snap.Streams, m.protocol, w)
-		if streamHead {
-			lines = append(lines, hintStyle.Render(cols.header(w)))
+	for i, line := range lines {
+		if lipgloss.Width(line) > w {
+			lines[i] = clipVisible(line, w)
 		}
-		lines = append(lines, m.streamLines(cols, streamRows, w)...)
 	}
-
-	if m.height <= 0 || m.height >= 3 {
-		lines = append(lines, clip(m.selectedLine(w), w))
-	}
-
-	if msgHead || msgRows > 0 {
-		msgs := m.messages()
-		cols := measureMessages(msgs, w)
-		if msgHead {
-			lines = append(lines, hintStyle.Render(cols.header(w)))
-		}
-		lines = append(lines, m.messageLines(msgs, cols, msgRows, w)...)
-	}
-
-	help := hintStyle.Render(helpText(w))
-	lines = append(lines, help)
-	lines = fitHeight(lines, m.height)
 	return strings.Join(lines, "\n")
 }
 
-func (m Model) title() string {
-	parts := []string{"wirecut"}
-	if m.protocol != "" {
-		parts = append(parts, m.protocol)
+func (m Model) termWidth() int {
+	if m.width <= 0 {
+		return 80
 	}
-	if m.addr != "" {
-		parts = append(parts, m.addr)
-	}
-	return strings.Join(parts, "  ")
+	return m.width
 }
 
-func (m Model) selectedLine(width int) string {
-	if !m.selectedOK {
-		return "no stream selected"
+// plan is the line budget. dataRows is how far pgup and pgdn move.
+type plan struct {
+	mode          string
+	streamContent int
+	msgContent    int
+	dataRows      int
+}
+
+func (m Model) plan() plan {
+	w := m.termWidth()
+	h := m.height
+	tape := m.focus == focusMessages && m.selectedOK
+	if h <= 0 {
+		if tape {
+			n := len(m.messages())
+			if n < 1 {
+				n = 6
+			}
+			return plan{mode: "open-tape", msgContent: n, dataRows: max(n, 1)}
+		}
+		n := len(m.snap.Streams)
+		rows := n
+		if rows < 1 {
+			rows = 6
+		}
+		return plan{mode: "open-list", streamContent: rows, msgContent: 5, dataRows: max(n, 1)}
 	}
+	if tape {
+		if h < 6 || w < 16 {
+			rows := h - 2
+			if rows < 1 {
+				rows = 1
+			}
+			return plan{mode: "compact-tape", msgContent: rows, dataRows: rows}
+		}
+		content := h - 5
+		if content < 1 {
+			content = 1
+		}
+		return plan{mode: "tape", msgContent: content, dataRows: content}
+	}
+	if h < 8 || w < 16 {
+		rows := h - 2
+		if rows < 1 {
+			rows = 1
+		}
+		return plan{mode: "compact-list", streamContent: rows, dataRows: rows}
+	}
+	body := h - 2
+	streamOuter := body * 3 / 5
+	if streamOuter < 3 {
+		streamOuter = 3
+	}
+	msgOuter := body - streamOuter
+	if msgOuter < 3 {
+		msgOuter = 3
+		streamOuter = body - msgOuter
+	}
+	sContent := streamOuter - 2
+	mContent := msgOuter - 2
+	data := sContent
+	if len(m.snap.Streams) > 0 && sContent >= 2 {
+		data = sContent - 1
+	}
+	if data < 1 {
+		data = 1
+	}
+	return plan{mode: "list", streamContent: sContent, msgContent: mContent, dataRows: data}
+}
+
+func (m Model) page() int {
+	n := m.plan().dataRows
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
+func (m Model) render(w int) []string {
+	switch m.plan().mode {
+	case "tape":
+		return m.tapeScreen(w)
+	case "compact-tape", "open-tape":
+		return m.compactTape(w)
+	case "compact-list":
+		return m.compactList(w)
+	case "open-list":
+		return m.openList(w)
+	default:
+		return m.listScreen(w)
+	}
+}
+
+func (m Model) listScreen(w int) []string {
+	p := m.plan()
+	lines := []string{m.header(w)}
+	lines = append(lines, frameLines(streamTitle(len(m.snap.Streams)), m.streamBody(w-2, p.streamContent), w)...)
+	lines = append(lines, frameLines("messages", m.listMessageBody(w-2, p.msgContent), w)...)
+	lines = append(lines, m.footer(w))
+	return lines
+}
+
+func (m Model) tapeScreen(w int) []string {
+	p := m.plan()
+	lines := []string{m.header(w), m.contextLine(w)}
+	lines = append(lines, frameLines(m.tapeTitle(), m.tapeBody(w-2, p.msgContent), w)...)
+	lines = append(lines, m.footer(w))
+	return lines
+}
+
+func (m Model) openList(w int) []string {
+	p := m.plan()
+	s := p.streamContent
+	if s < 6 {
+		s = 6
+	}
+	msg := p.msgContent
+	if msg < 4 {
+		msg = 4
+	}
+	lines := []string{m.header(w)}
+	lines = append(lines, frameLines(streamTitle(len(m.snap.Streams)), m.streamBody(w-2, s), w)...)
+	lines = append(lines, frameLines("messages", m.listMessageBody(w-2, msg), w)...)
+	lines = append(lines, m.footer(w))
+	return lines
+}
+
+func (m Model) compactList(w int) []string {
+	p := m.plan()
+	lines := []string{m.header(w)}
+	body := m.streamBody(w, p.streamContent)
+	if len(body) > p.streamContent {
+		body = body[:p.streamContent]
+	}
+	lines = append(lines, body...)
+	for len(lines) < m.height-1 {
+		lines = append(lines, fillLine(w, colBg))
+	}
+	if m.height > 0 && len(lines) > m.height-1 {
+		lines = lines[:m.height-1]
+	}
+	lines = append(lines, m.footer(w))
+	return lines
+}
+
+func (m Model) compactTape(w int) []string {
+	p := m.plan()
+	lines := []string{m.header(w)}
+	room := p.msgContent
+	if m.height > 0 {
+		room = m.height - 2
+	}
+	if room > 1 {
+		lines = append(lines, m.contextLine(w))
+		room--
+	}
+	body := m.tapeBody(w, room)
+	if len(body) > room {
+		body = body[:room]
+	}
+	lines = append(lines, body...)
+	for m.height > 0 && len(lines) < m.height-1 {
+		lines = append(lines, fillLine(w, colBg))
+	}
+	if m.height > 0 && len(lines) > m.height-1 {
+		lines = lines[:m.height-1]
+	}
+	lines = append(lines, m.footer(w))
+	return lines
+}
+
+func streamTitle(n int) string {
+	switch n {
+	case 0:
+		return "streams"
+	case 1:
+		return "1 stream"
+	default:
+		return fmt.Sprintf("%d streams", n)
+	}
+}
+
+func (m Model) tapeTitle() string {
+	if len(m.messages()) < 2 {
+		return "tape"
+	}
+	if m.follow {
+		return "tape · following"
+	}
+	return "tape · paused"
+}
+
+func (m Model) header(w int) string {
+	name := styleText(" wirecut", colFg, colBar, true)
+	used := runeLen(" wirecut")
+	var pill string
+	pillW := 0
+	right := m.headerRight()
+	// The status chip stays when the protocol still fits beside it.
+	if used+runeLen(" listening ")+1+runeLen(m.protocolOrDash()) <= w {
+		pill = styleText(" listening ", colOnAccent, colAccent, true)
+		pillW = runeLen(" listening ")
+		used += pillW
+	}
+	if used+1+runeLen(right) > w {
+		right = m.protocolOrDash()
+	}
+	if used+1+runeLen(right) > w {
+		right = clip(right, max(0, w-used-1))
+	}
+	rightW := runeLen(right)
+	gap := w - used - rightW
+	if gap < 0 {
+		gap = 0
+	}
+	mid := styleText(strings.Repeat(" ", gap), colFg, colBar, false)
+	line := name + pill + mid
+	if rightW > 0 {
+		line += styleText(right, colFg, colBar, false)
+	}
+	if lipgloss.Width(line) < w {
+		line += styleText(strings.Repeat(" ", w-lipgloss.Width(line)), colFg, colBar, false)
+	}
+	return line
+}
+
+func (m Model) protocolOrDash() string {
+	if m.protocol == "" {
+		return "-"
+	}
+	return m.protocol
+}
+
+func (m Model) headerRight() string {
+	proto := m.protocolOrDash()
+	if m.addr == "" {
+		return proto
+	}
+	return proto + " · " + m.addr
+}
+
+func (m Model) footer(w int) string {
+	text := footerText(m.footerMode(), w)
+	groups := strings.Split(text, "  ")
+	var spans []span
+	if text != "" && runeLen(text)+1 <= w {
+		spans = append(spans, span{" ", colMuted, false})
+	}
+	for i, g := range groups {
+		if g == "" {
+			continue
+		}
+		if i > 0 {
+			spans = append(spans, span{"  ", colMuted, false})
+		}
+		key, label, ok := strings.Cut(g, " ")
+		spans = append(spans, span{key, colAccent, true})
+		if ok {
+			spans = append(spans, span{" " + label, colMuted, false})
+		}
+	}
+	return paint(spans, w, colBar)
+}
+
+func (m Model) footerMode() string {
+	if m.focus == focusMessages {
+		if len(m.messages()) == 0 {
+			return "tape-empty"
+		}
+		return "tape"
+	}
+	if len(m.snap.Streams) == 0 {
+		return "idle"
+	}
+	return "streams"
+}
+
+func footerText(mode string, w int) string {
+	var choices []string
+	switch mode {
+	case "tape":
+		choices = []string{
+			"j/k move  pgup/pgdn page  g/G top/end  left back  q quit",
+			"j/k move  g/G top/end  left back  q quit",
+			"j/k move  left back  q quit",
+			"left back  q quit",
+			"q quit",
+		}
+	case "tape-empty":
+		choices = []string{"left back  q quit", "q quit"}
+	case "idle":
+		choices = []string{"q quit"}
+	default:
+		choices = []string{
+			"j/k move  pgup/pgdn page  g/G top/end  enter open  q quit",
+			"j/k move  g/G top/end  enter open  q quit",
+			"j/k move  enter open  q quit",
+			"enter open  q quit",
+			"q quit",
+		}
+	}
+	for _, s := range choices {
+		if w <= 0 || runeLen(s) <= w {
+			return s
+		}
+	}
+	return clip("q quit", w)
+}
+
+func (m Model) contextLine(w int) string {
 	st, ok := m.findStream(m.selected)
 	if !ok {
-		return fmt.Sprintf("stream %d", m.selected)
+		return paint([]span{{fmt.Sprintf("stream %d", m.selected), colFg, true}}, w, colBar)
 	}
 	proto := st.Protocol
 	if proto == "" {
@@ -76,26 +358,459 @@ func (m Model) selectedLine(width int) string {
 	if route == "" {
 		route = "-"
 	}
-	rule := st.LastRule
-	if rule == "" {
-		rule = "-"
+	spans := []span{
+		{fmt.Sprintf(" stream %d", st.ID), colFg, true},
+		{proto, colFg, false},
+		{route, colFg, false},
+		{fmt.Sprintf("c2u %d", st.ToUpstream), colC2U, false},
+		{fmt.Sprintf("u2c %d", st.ToClient), colU2C, false},
 	}
-	parts := []string{
-		fmt.Sprintf("stream %d", st.ID),
-		proto,
-		route,
-		fmt.Sprintf("c2u %d", st.ToUpstream),
-		fmt.Sprintf("u2c %d", st.ToClient),
-		"rule " + rule,
+	if st.LastRule != "" {
+		spans = append(spans, span{st.LastRule, colRule, false})
 	}
 	if n := len(m.messages()); n > 1 {
 		if m.follow {
-			parts = append(parts, "tail")
+			spans = append(spans, span{"following", colAccent, false})
 		} else {
-			parts = append(parts, "scroll")
+			spans = append(spans, span{"paused", colRule, false})
 		}
 	}
-	return joinFit(parts, width)
+	return paintFit(spans, span{"  ", colMuted, false}, w, colBar)
+}
+
+func paintFit(spans []span, sep span, width int, bg lipgloss.Color) string {
+	for len(spans) > 1 && joinedWidth(spans, sep) > width {
+		spans = spans[:len(spans)-1]
+	}
+	var out []span
+	for i, sp := range spans {
+		if i > 0 {
+			out = append(out, sep)
+		}
+		out = append(out, sp)
+	}
+	return paint(out, width, bg)
+}
+
+func joinedWidth(spans []span, sep span) int {
+	n := 0
+	for i, sp := range spans {
+		if i > 0 {
+			n += runeLen(sep.text)
+		}
+		n += runeLen(sp.text)
+	}
+	return n
+}
+
+func (m Model) streamBody(inner, n int) []string {
+	if n <= 0 {
+		return nil
+	}
+	if inner < 1 {
+		inner = 1
+	}
+	if len(m.snap.Streams) == 0 {
+		return hintBody(inner, n, "waiting for a client", m.listenLine(), "A stream appears here when a client connects.")
+	}
+	cols := measureStreams(m.snap.Streams, m.protocol, inner)
+	lines := make([]string, 0, n)
+	room := n
+	if n >= 2 {
+		lines = append(lines, m.streamHeader(cols, inner))
+		room--
+	}
+	lines = append(lines, m.streamRows(cols, room, inner)...)
+	for len(lines) < n {
+		lines = append(lines, fillLine(inner, colBg))
+	}
+	if len(lines) > n {
+		lines = lines[:n]
+	}
+	return lines
+}
+
+func (m Model) listenLine() string {
+	proto := m.protocol
+	if proto == "" {
+		proto = "connections"
+	}
+	if m.addr == "" {
+		return "Listening for " + proto + "."
+	}
+	return fmt.Sprintf("Listening for %s on %s.", proto, m.addr)
+}
+
+func (m Model) listMessageBody(inner, n int) []string {
+	if !m.selectedOK {
+		return hintBody(inner, n, "no stream selected", "Enter opens the tape.")
+	}
+	count := len(m.messages())
+	noun := "messages"
+	if count == 1 {
+		noun = "message"
+	}
+	return hintBody(inner, n,
+		fmt.Sprintf("stream %d", m.selected),
+		fmt.Sprintf("%d %s. Enter opens the tape.", count, noun),
+	)
+}
+
+func hintBody(inner, n int, title string, details ...string) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fillLine(inner, colBg)
+	}
+	if n <= 0 {
+		return out
+	}
+	row := 0
+	if n > 1 {
+		row = 1
+	}
+	out[row] = paint([]span{{"  " + title, colAccent, true}}, inner, colBg)
+	row += 2
+	for _, line := range details {
+		if row >= n {
+			break
+		}
+		out[row] = paint([]span{{"  " + line, colMuted, false}}, inner, colBg)
+		row++
+	}
+	return out
+}
+
+func (m Model) tapeBody(inner, n int) []string {
+	if n <= 0 {
+		return nil
+	}
+	if inner < 1 {
+		inner = 1
+	}
+	msgs := m.messages()
+	if len(msgs) == 0 {
+		return hintBody(inner, n, "no messages yet", "This stream has no records in the ring.")
+	}
+	start, end := visible(len(msgs), m.msgCursor, n)
+	if end-start > n {
+		end = start + n
+	}
+	out := make([]string, 0, n)
+	for i := start; i < end; i++ {
+		active := i == m.msgCursor && m.focus == focusMessages
+		out = append(out, messageLine(msgs[i], inner, active))
+	}
+	for len(out) < n {
+		out = append(out, fillLine(inner, colBg))
+	}
+	return out
+}
+
+func (m Model) streamHeader(cols streamCols, width int) string {
+	protoLabel := "proto"
+	if cols.proto >= 8 {
+		protoLabel = "protocol"
+	}
+	return paintRow("  ", colMuted, []cell{
+		{cols.id, "id", true, colMuted, false},
+		{cols.proto, protoLabel, false, colMuted, false},
+		{cols.route, "route", false, colMuted, false},
+		{cols.up, "c2u", true, colC2U, false},
+		{cols.down, "u2c", true, colU2C, false},
+		{cols.rule, "rule", false, colRule, false},
+	}, width, colBg)
+}
+
+func (m Model) streamRows(cols streamCols, rows, width int) []string {
+	if rows <= 0 {
+		return nil
+	}
+	items := m.snap.Streams
+	start, end := visible(len(items), m.streamCursor, rows)
+	if end-start > rows {
+		end = start + rows
+	}
+	out := make([]string, 0, rows)
+	for i := start; i < end; i++ {
+		out = append(out, m.streamRow(cols, items[i], i == m.streamCursor && m.focus == focusStreams, width))
+	}
+	return out
+}
+
+func (m Model) streamRow(cols streamCols, st proxy.Stream, active bool, width int) string {
+	bg := colBg
+	mark := "  "
+	markFg := colMuted
+	if active {
+		bg = colSelect
+		mark = "> "
+		markFg = colAccent
+	}
+	proto := st.Protocol
+	if proto == "" {
+		proto = m.protocol
+	}
+	route := st.Route
+	if route == "" {
+		route = "-"
+	}
+	rule := st.LastRule
+	ruleFg := colMuted
+	if rule == "" {
+		rule = "-"
+	} else {
+		ruleFg = colRule
+	}
+	idFg := colFg
+	idBold := false
+	if active {
+		idFg = colAccent
+		idBold = true
+	}
+	return paintRow(mark, markFg, []cell{
+		{cols.id, fmt.Sprintf("%d", st.ID), true, idFg, idBold},
+		{cols.proto, proto, false, colFg, false},
+		{cols.route, route, false, colFg, false},
+		{cols.up, fmt.Sprintf("%d", st.ToUpstream), true, colC2U, false},
+		{cols.down, fmt.Sprintf("%d", st.ToClient), true, colU2C, false},
+		{cols.rule, rule, false, ruleFg, false},
+	}, width, bg)
+}
+
+type cell struct {
+	w     int
+	text  string
+	right bool
+	fg    lipgloss.Color
+	bold  bool
+}
+
+func paintRow(mark string, markFg lipgloss.Color, cells []cell, width int, bg lipgloss.Color) string {
+	last := -1
+	for i, c := range cells {
+		if c.w > 0 {
+			last = i
+		}
+	}
+	spans := []span{{mark, markFg, mark == "> "}}
+	first := true
+	for i, c := range cells {
+		if c.w <= 0 {
+			continue
+		}
+		if !first {
+			spans = append(spans, span{" ", colMuted, false})
+		}
+		first = false
+		text := c.text
+		if i == last {
+			text = clip(text, c.w)
+		} else if c.right {
+			text = padLeft(text, c.w)
+		} else {
+			text = padRight(text, c.w)
+		}
+		spans = append(spans, span{text, c.fg, c.bold})
+	}
+	return paint(spans, width, bg)
+}
+
+func messageLine(e proxy.Entry, width int, active bool) string {
+	bg := colBg
+	mark := "  "
+	markFg := colMuted
+	if active {
+		bg = colSelect
+		mark = "> "
+		markFg = colAccent
+	}
+	body := width - runeLen(mark)
+	if body < 1 {
+		return paint([]span{{clip(mark, width), markFg, active}}, width, bg)
+	}
+	spans := append([]span{{mark, markFg, active}}, messageSpans(e, body)...)
+	return paint(spans, width, bg)
+}
+
+func messageSpans(e proxy.Entry, width int) []span {
+	if width <= 0 {
+		return nil
+	}
+	dir, dfg := shortDir(e.Dir)
+	pieces := []msgPiece{
+		{name: "dir", spans: []span{{dir, dfg, true}}, keep: true},
+		{name: "idx", spans: []span{{fmt.Sprintf("#%d", e.Index), colFg, false}}, keep: true},
+		{name: "size", spans: []span{{fmt.Sprintf("%d B", e.Bytes), colMuted, false}}},
+	}
+	action := actionText(e.Action)
+	act := []span{{action, actionColor(action), false}}
+	if e.Rule != "" {
+		act = append(act, span{" · ", colMuted, false}, span{e.Rule, colRule, false})
+	}
+	pieces = append(pieces, msgPiece{name: "action", spans: act, keep: true})
+	if e.HasQoS {
+		pieces = append(pieces, msgPiece{name: "qos", spans: []span{{fmt.Sprintf("qos %d", e.QoS), colMuted, false}}})
+	}
+	if route := messageRoute(e); route != "" {
+		pieces = append(pieces, msgPiece{name: "route", spans: []span{{route, colMuted, false}}})
+	}
+	if preview := oneLine(e.Preview); preview != "" {
+		if runeLen(preview) > 64 {
+			preview = clip(preview, 64)
+		}
+		pieces = append(pieces, msgPiece{name: "preview", spans: []span{{preview, colFg, false}}})
+	}
+	if e.DecodeError != "" {
+		pieces = append(pieces, msgPiece{name: "error", spans: []span{{"error " + e.DecodeError, colError, false}}, keep: true})
+	}
+	pieces = fitPieces(pieces, width)
+	var spans []span
+	for i, p := range pieces {
+		if len(p.spans) == 0 {
+			continue
+		}
+		if i > 0 {
+			spans = append(spans, span{"  ", colMuted, false})
+		}
+		spans = append(spans, p.spans...)
+	}
+	return spans
+}
+
+type msgPiece struct {
+	name  string
+	spans []span
+	keep  bool
+}
+
+func fitPieces(pieces []msgPiece, width int) []msgPiece {
+	for piecesWidth(pieces) > width {
+		if shrinkNamed(pieces, "preview", 12) {
+			continue
+		}
+		if dropNamed(pieces, "route") || dropNamed(pieces, "qos") || dropNamed(pieces, "size") {
+			continue
+		}
+		if shrinkNamed(pieces, "preview", 4) {
+			continue
+		}
+		if shrinkRule(pieces) {
+			continue
+		}
+		if dropNamed(pieces, "preview") {
+			continue
+		}
+		if shrinkNamed(pieces, "error", 6) {
+			continue
+		}
+		if dropNamed(pieces, "action") || dropNamed(pieces, "error") || dropNamed(pieces, "idx") {
+			continue
+		}
+		break
+	}
+	return pieces
+}
+
+func piecesWidth(pieces []msgPiece) int {
+	n := 0
+	seen := 0
+	for _, p := range pieces {
+		if len(p.spans) == 0 {
+			continue
+		}
+		if seen > 0 {
+			n += 2
+		}
+		seen++
+		for _, sp := range p.spans {
+			n += runeLen(sp.text)
+		}
+	}
+	return n
+}
+
+func findPiece(pieces []msgPiece, name string) *msgPiece {
+	for i := range pieces {
+		if pieces[i].name == name && len(pieces[i].spans) > 0 {
+			return &pieces[i]
+		}
+	}
+	return nil
+}
+
+func dropNamed(pieces []msgPiece, name string) bool {
+	p := findPiece(pieces, name)
+	if p == nil || p.keep && name != "action" && name != "error" && name != "idx" {
+		return false
+	}
+	if p.keep && name == "dir" {
+		return false
+	}
+	p.spans = nil
+	return true
+}
+
+func shrinkNamed(pieces []msgPiece, name string, min int) bool {
+	p := findPiece(pieces, name)
+	if p == nil {
+		return false
+	}
+	last := &p.spans[len(p.spans)-1]
+	if runeLen(last.text) <= min {
+		return false
+	}
+	next := runeLen(last.text) - 1
+	if next < min {
+		next = min
+	}
+	clipped := clip(last.text, next)
+	if clipped == last.text {
+		return false
+	}
+	last.text = clipped
+	return true
+}
+
+func shrinkRule(pieces []msgPiece) bool {
+	p := findPiece(pieces, "action")
+	if p == nil || len(p.spans) < 3 {
+		return false
+	}
+	rule := &p.spans[len(p.spans)-1]
+	if runeLen(rule.text) <= 8 {
+		return false
+	}
+	rule.text = clip(rule.text, runeLen(rule.text)-1)
+	return true
+}
+
+func shortDir(d proxy.Direction) (string, lipgloss.Color) {
+	switch d {
+	case proxy.ClientToUpstream:
+		return "c2u", colC2U
+	case proxy.UpstreamToClient:
+		return "u2c", colU2C
+	default:
+		return "unk", colMuted
+	}
+}
+
+func messageRoute(e proxy.Entry) string {
+	if e.Topic != "" {
+		return e.Topic
+	}
+	return e.Route
+}
+
+func actionColor(action string) lipgloss.Color {
+	switch action {
+	case "drop", "close":
+		return colError
+	case "forward":
+		return colMuted
+	default:
+		return colRule
+	}
 }
 
 func (m Model) findStream(id uint64) (proxy.Stream, bool) {
@@ -105,115 +820,6 @@ func (m Model) findStream(id uint64) (proxy.Stream, bool) {
 		}
 	}
 	return proxy.Stream{}, false
-}
-
-func (m Model) streamLines(cols streamCols, rows, width int) []string {
-	if rows <= 0 {
-		return nil
-	}
-	items := m.snap.Streams
-	if len(items) == 0 {
-		return []string{clip("  none", width)}
-	}
-	start, end := visible(len(items), m.streamCursor, rows)
-	if end-start > rows {
-		end = start + rows
-	}
-	out := make([]string, 0, end-start)
-	for i := start; i < end; i++ {
-		st := items[i]
-		active := i == m.streamCursor && m.focus == focusStreams
-		mark := "  "
-		if active {
-			mark = "> "
-		} else if m.selectedOK && st.ID == m.selected {
-			mark = "* "
-		}
-		line := cols.stream(mark, st, m.protocol, width)
-		if active {
-			line = cursorStyle.Render(line)
-		}
-		out = append(out, line)
-	}
-	return out
-}
-
-func (m Model) messageLines(msgs []proxy.Entry, cols msgCols, rows, width int) []string {
-	if rows <= 0 {
-		return nil
-	}
-	if !m.selectedOK {
-		return []string{clip("  enter selects a stream", width)}
-	}
-	if len(msgs) == 0 {
-		return []string{clip("  none", width)}
-	}
-	start, end := visible(len(msgs), m.msgCursor, rows)
-	if end-start > rows {
-		end = start + rows
-	}
-	out := make([]string, 0, end-start)
-	for i := start; i < end; i++ {
-		active := i == m.msgCursor && m.focus == focusMessages
-		mark := "  "
-		if active {
-			mark = "> "
-		}
-		line := cols.message(mark, msgs[i], width)
-		if active {
-			line = cursorStyle.Render(line)
-		}
-		out = append(out, line)
-	}
-	return out
-}
-
-// frame is how many body rows fit under the title and above the help line.
-// A short terminal keeps one stream row and gives the rest to messages.
-func (m Model) frame() (streamHead, msgHead bool, streamRows, msgRows int) {
-	nS := len(m.snap.Streams)
-	if nS == 0 {
-		nS = 1
-	}
-	nM := 1
-	if m.selectedOK {
-		if n := len(m.messages()); n > 0 {
-			nM = n
-		}
-	}
-	if m.height <= 0 {
-		return true, true, nS, nM
-	}
-	if m.height < 3 {
-		return false, false, 0, 0
-	}
-	body := m.height - 3 // title, selected stream, help
-	heads := body >= 6
-	if heads {
-		body -= 2
-	}
-	if body < 1 {
-		return false, false, 0, 0
-	}
-	s := body / 3
-	if s < 1 {
-		s = 1
-	}
-	if s > nS {
-		s = nS
-	}
-	msg := body - s
-	if msg < 1 && s > 1 {
-		s--
-		msg = body - s
-	}
-	if msg < 0 {
-		msg = 0
-	}
-	if msg > nM {
-		msg = nM
-	}
-	return heads && s > 0, heads && msg > 0, s, msg
 }
 
 func fitHeight(lines []string, height int) []string {
@@ -235,110 +841,8 @@ func fitHeight(lines []string, height int) []string {
 	return out
 }
 
-func helpText(width int) string {
-	choices := []string{
-		"j/k move  pgup/pgdn page  enter select  left back  g/G ends  q quit",
-		"j/k move  enter select  left back  g/G ends  q quit",
-		"j/k move  enter select  left back  q quit",
-		"j/k move  enter select  q quit",
-		"j/k  enter  q",
-	}
-	for _, s := range choices {
-		if runeLen(s) <= width || width <= 0 {
-			return s
-		}
-	}
-	return clip(choices[len(choices)-1], width)
-}
-
-func joinFit(parts []string, width int) string {
-	if len(parts) == 0 || width <= 0 {
-		return ""
-	}
-	for n := len(parts); n >= 1; n-- {
-		s := strings.Join(parts[:n], "  ")
-		if runeLen(s) <= width || n == 1 {
-			return clip(s, width)
-		}
-	}
-	return ""
-}
-
-type cell struct {
-	w     int
-	text  string
-	right bool
-}
-
-func joinCells(mark string, cells []cell, width int) string {
-	last := -1
-	for i, c := range cells {
-		if c.w > 0 {
-			last = i
-		}
-	}
-	var b strings.Builder
-	b.WriteString(mark)
-	first := true
-	for i, c := range cells {
-		if c.w <= 0 {
-			continue
-		}
-		if !first {
-			b.WriteByte(' ')
-		}
-		first = false
-		// The last column is the preview or the rule. Padding it only
-		// draws an empty bar after the text.
-		if i == last {
-			b.WriteString(clip(c.text, c.w))
-			continue
-		}
-		if c.right {
-			b.WriteString(padLeft(c.text, c.w))
-		} else {
-			b.WriteString(padRight(c.text, c.w))
-		}
-	}
-	return clip(b.String(), width)
-}
-
 type streamCols struct {
 	id, proto, route, up, down, rule int
-}
-
-func (c streamCols) header(width int) string {
-	return joinCells("  ", []cell{
-		{c.id, "id", true},
-		{c.proto, "proto", false},
-		{c.route, "route", false},
-		{c.up, "c2u", true},
-		{c.down, "u2c", true},
-		{c.rule, "rule", false},
-	}, width)
-}
-
-func (c streamCols) stream(mark string, st proxy.Stream, fallback string, width int) string {
-	proto := st.Protocol
-	if proto == "" {
-		proto = fallback
-	}
-	route := st.Route
-	if route == "" {
-		route = "-"
-	}
-	rule := st.LastRule
-	if rule == "" {
-		rule = "-"
-	}
-	return joinCells(mark, []cell{
-		{c.id, fmt.Sprintf("%d", st.ID), true},
-		{c.proto, proto, false},
-		{c.route, route, false},
-		{c.up, fmt.Sprintf("%d", st.ToUpstream), true},
-		{c.down, fmt.Sprintf("%d", st.ToClient), true},
-		{c.rule, rule, false},
-	}, width)
 }
 
 func measureStreams(streams []proxy.Stream, fallback string, width int) streamCols {
@@ -409,203 +913,9 @@ func (c streamCols) used() int {
 	return n + gaps
 }
 
-type msgCols struct {
-	idx, dir, route, rule, action, bytes, preview int
-}
-
-func (c msgCols) header(width int) string {
-	return joinCells("  ", []cell{
-		{c.idx, "idx", true},
-		{c.dir, "dir", false},
-		{c.route, "route", false},
-		{c.rule, "rule", false},
-		{c.action, "action", false},
-		{c.bytes, "bytes", true},
-		{c.preview, "preview", false},
-	}, width)
-}
-
-func (c msgCols) message(mark string, e proxy.Entry, width int) string {
-	return joinCells(mark, []cell{
-		{c.idx, fmt.Sprintf("%d", e.Index), true},
-		{c.dir, dirText(e.Dir, c.dir), false},
-		{c.route, routeText(e, c.route), false},
-		{c.rule, dash(e.Rule), false},
-		{c.action, actionText(e.Action), false},
-		{c.bytes, fmt.Sprintf("%d", e.Bytes), true},
-		{c.preview, previewText(e, c.preview), false},
-	}, width)
-}
-
-func (c msgCols) used() int {
-	n := 2 + c.idx + c.dir + c.route + c.rule + c.preview
-	gaps := 4
-	if c.action > 0 {
-		n += c.action
-		gaps++
-	}
-	if c.bytes > 0 {
-		n += c.bytes
-		gaps++
-	}
-	return n + gaps
-}
-
-func measureMessages(msgs []proxy.Entry, width int) msgCols {
-	c := msgCols{idx: 3, dir: 3, route: 5, rule: 4, preview: 8}
-	maxRoute, maxRule, maxAction, maxBytes := 5, 4, 7, 1
-	for _, e := range msgs {
-		c.idx = max(c.idx, digits(e.Index))
-		maxRoute = max(maxRoute, runeLen(routeText(e, 0)))
-		maxRule = max(maxRule, runeLen(dash(e.Rule)))
-		maxAction = max(maxAction, runeLen(actionText(e.Action)))
-		n := e.Bytes
-		if n < 0 {
-			n = 0
-		}
-		if d := digits(uint64(n)); d > maxBytes {
-			maxBytes = d
-		}
-	}
-	if c.idx > 6 {
-		c.idx = 6
-	}
-	c.route = maxRoute
-	if c.route > 36 {
-		c.route = 36
-	}
-	c.rule = maxRule
-	if c.rule > 18 {
-		c.rule = 18
-	}
-	c.dir = 19
-	if width >= 84 {
-		c.action = maxAction
-		if c.action < 6 {
-			c.action = 6
-		}
-		if c.action > 10 {
-			c.action = 10
-		}
-	}
-	if width >= 100 {
-		c.bytes = maxBytes
-		if c.bytes < 5 {
-			c.bytes = 5
-		}
-		if c.bytes > 8 {
-			c.bytes = 8
-		}
-	}
-	for c.used() > width && c.bytes > 0 {
-		c.bytes = 0
-	}
-	for c.used() > width && c.action > 0 {
-		c.action = 0
-	}
-	for c.used() > width && c.dir > 3 {
-		c.dir = 3
-	}
-	for c.used() > width && c.route > 6 {
-		c.route--
-	}
-	for c.used() > width && c.preview > 6 {
-		c.preview--
-	}
-	for c.used() > width && c.rule > 8 {
-		c.rule--
-	}
-	for c.used() > width && c.route > 4 {
-		c.route--
-	}
-	for c.used() > width && c.rule > 4 {
-		c.rule--
-	}
-	for c.used() > width && c.preview > 1 {
-		c.preview--
-	}
-	spare := width - c.used()
-	if spare > 0 {
-		room := 36 - c.preview
-		if room > spare {
-			room = spare
-		}
-		if room > 0 {
-			c.preview += room
-		}
-	}
-	return c
-}
-
-func dirText(d proxy.Direction, col int) string {
-	full := d.String()
-	if col >= runeLen(full) {
-		return full
-	}
-	switch d {
-	case proxy.ClientToUpstream:
-		return "c2u"
-	case proxy.UpstreamToClient:
-		return "u2c"
-	default:
-		return "unk"
-	}
-}
-
-func routeText(e proxy.Entry, col int) string {
-	route := e.Route
-	if e.Topic != "" {
-		route = e.Topic
-	}
-	if route == "" {
-		route = "-"
-	}
-	if !e.HasQoS {
-		return route
-	}
-	with := fmt.Sprintf("%s qos=%d", route, e.QoS)
-	if col <= 0 || runeLen(with) <= col {
-		return with
-	}
-	return route
-}
-
-func previewText(e proxy.Entry, col int) string {
-	p := oneLine(e.Preview)
-	if p == "" {
-		p = "-"
-	}
-	if e.DecodeError == "" {
-		return p
-	}
-	note := "decode_error=" + e.DecodeError
-	if col > 0 && runeLen(note) > col {
-		note = e.DecodeError
-	}
-	both := p + " " + note
-	if col <= 0 || runeLen(both) <= col {
-		return both
-	}
-	if col <= runeLen(note) {
-		return clip(note, col)
-	}
-	room := col - runeLen(note) - 1
-	if room < 1 {
-		return clip(note, col)
-	}
-	return clip(p, room) + " " + note
-}
-
 func actionText(s string) string {
 	if s == "" {
 		return "forward"
-	}
-	return s
-}
-
-func dash(s string) string {
-	if s == "" {
-		return "-"
 	}
 	return s
 }
