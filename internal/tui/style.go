@@ -7,21 +7,22 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// A small palette. Direction, rule hits, and errors are the only hues
-// on a row. Chrome uses one accent so the screen stays calm.
+// btop-like palette: a dark field and a few strong hues.
+// Green, cyan, yellow, red, and magenta are the only accents.
 const (
-	colBg       = lipgloss.Color("#1b2128")
-	colBar      = lipgloss.Color("#30363d")
-	colFg       = lipgloss.Color("#dce3ea")
-	colMuted    = lipgloss.Color("#93a0b0")
-	colLine     = lipgloss.Color("#6d8b92")
-	colAccent   = lipgloss.Color("#8ec8c8")
-	colSelect   = lipgloss.Color("#2f555c")
-	colC2U      = lipgloss.Color("#9dccb0")
-	colU2C      = lipgloss.Color("#8eb4d4")
-	colRule     = lipgloss.Color("#e0b060")
-	colError    = lipgloss.Color("#e09090")
-	colOnAccent = lipgloss.Color("#142226")
+	colBg      = lipgloss.Color("#121212")
+	colBgAlt   = lipgloss.Color("#3a3a3a")
+	colHead    = lipgloss.Color("#00005f")
+	colSel     = lipgloss.Color("#005f87")
+	colFg      = lipgloss.Color("#e8e8e8")
+	colMuted   = lipgloss.Color("#6c6c6c")
+	colGreen   = lipgloss.Color("#00ff5f")
+	colCyan    = lipgloss.Color("#00d7ff")
+	colYellow  = lipgloss.Color("#ffd700")
+	colRed     = lipgloss.Color("#ff005f")
+	colMagenta = lipgloss.Color("#ff00ff")
+	colOrange  = lipgloss.Color("#ff5f00")
+	colWhite   = lipgloss.Color("#ffffff")
 )
 
 type span struct {
@@ -42,7 +43,7 @@ func styleText(text string, fg, bg lipgloss.Color, bold bool) string {
 }
 
 // paint draws spans on a solid background and pads or clips to width.
-// Width is in runes. The palette is ASCII plus a few width-1 marks.
+// Width is in runes. Meter blocks and the selection bar are width 1.
 func paint(spans []span, width int, bg lipgloss.Color) string {
 	if width <= 0 {
 		return ""
@@ -77,61 +78,6 @@ func paint(spans []span, width int, bg lipgloss.Color) string {
 
 func fillLine(width int, bg lipgloss.Color) string {
 	return paint(nil, width, bg)
-}
-
-func borderRune(ch string) string {
-	return styleText(ch, colLine, colBg, false)
-}
-
-func topBorder(title string, w int) string {
-	if w <= 0 {
-		return ""
-	}
-	if w < 2 {
-		return paint([]span{{strings.Repeat("─", w), colLine, false}}, w, colBg)
-	}
-	// ╭─ title ─╮  chrome is 5 runes plus the title.
-	maxTitle := w - 5
-	if title == "" || maxTitle < 1 {
-		return paint([]span{{"╭" + strings.Repeat("─", w-2) + "╮", colLine, false}}, w, colBg)
-	}
-	title = clip(title, maxTitle)
-	dashes := w - 5 - runeLen(title)
-	if dashes < 0 {
-		dashes = 0
-	}
-	return paint([]span{
-		{"╭─ ", colLine, false},
-		{title, colAccent, true},
-		{" " + strings.Repeat("─", dashes) + "╮", colLine, false},
-	}, w, colBg)
-}
-
-func bottomBorder(w int) string {
-	if w <= 0 {
-		return ""
-	}
-	if w < 2 {
-		return paint([]span{{strings.Repeat("─", w), colLine, false}}, w, colBg)
-	}
-	return paint([]span{{"╰" + strings.Repeat("─", w-2) + "╯", colLine, false}}, w, colBg)
-}
-
-func frameLines(title string, body []string, w int) []string {
-	out := make([]string, 0, len(body)+2)
-	out = append(out, topBorder(title, w))
-	inner := w - 2
-	if inner < 1 {
-		return out
-	}
-	for _, line := range body {
-		if lipgloss.Width(line) != inner {
-			line = paint([]span{{stripANSI(line), colFg, false}}, inner, colBg)
-		}
-		out = append(out, borderRune("│")+line+borderRune("│"))
-	}
-	out = append(out, bottomBorder(w))
-	return out
 }
 
 func clipVisible(s string, n int) string {
@@ -174,27 +120,4 @@ func clipVisible(s string, n int) string {
 
 func isFinal(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
-}
-
-func stripANSI(s string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); {
-		if s[i] == 0x1b {
-			j := i + 1
-			if j < len(s) && s[j] == '[' {
-				j++
-				for j < len(s) && !isFinal(s[j]) {
-					j++
-				}
-				if j < len(s) {
-					j++
-				}
-			}
-			i = j
-			continue
-		}
-		b.WriteByte(s[i])
-		i++
-	}
-	return b.String()
 }

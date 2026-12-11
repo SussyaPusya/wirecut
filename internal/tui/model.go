@@ -1,5 +1,6 @@
 // Package tui is the bubbletea view of the inspector ring.
-// The screen lists streams and the messages of the selected stream.
+// The screen is a full-frame dashboard: a status bar, meters, a stream
+// table, and the selected stream's message tape.
 // Keys move that view. They do not pause a message and they do not edit a payload.
 // The relay writes the ring and never waits for a reader. Mutations stay in YAML.
 package tui
@@ -38,6 +39,7 @@ type Model struct {
 	follow       bool
 	width        int
 	height       int
+	started      time.Time
 }
 
 // New starts on the stream list. cancel runs on q, the same shutdown as SIGTERM.
@@ -48,6 +50,7 @@ func New(ring *proxy.Ring, protocol, addr string, cancel func()) Model {
 		addr:     addr,
 		cancel:   cancel,
 		width:    80,
+		started:  time.Now(),
 	}
 	if ring != nil {
 		m.snap = ring.Snapshot()
