@@ -166,8 +166,8 @@ func TestSmallTerminalStaysReadable(t *testing.T) {
 	if strings.Contains(view, "Messages keep moving") {
 		t.Fatalf("help turned into a manual:\n%s", view)
 	}
-	if strings.Count(view, "╭") < 1 {
-		t.Fatalf("tape has no frame:\n%s", view)
+	if strings.ContainsAny(view, "╭╮╯╰┌┐└┘│") {
+		t.Fatalf("framed card:\n%s", view)
 	}
 }
 
@@ -209,17 +209,31 @@ func TestIdleScreenWaitsForAClient(t *testing.T) {
 	view := plain(raw)
 	for _, want := range []string{
 		"wirecut",
-		"listening",
 		"websocket",
 		"127.0.0.1:8080",
+		"up ",
+		"0 streams",
 		"waiting for a client",
-		"Listening for websocket on 127.0.0.1:8080.",
-		"no stream selected",
 		"q quit",
 	} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("missing %s\n%s", want, view)
 		}
+	}
+	if strings.Contains(view, "listening") || strings.Contains(view, "Listening for") {
+		t.Fatalf("idle is still a listening card:\n%s", view)
+	}
+	if strings.Contains(view, "█") {
+		t.Fatalf("idle meters should sit at zero:\n%s", view)
+	}
+	if !strings.Contains(view, "░") {
+		t.Fatalf("idle meters have no track:\n%s", view)
+	}
+	if strings.Count(view, "waiting for a client") != 1 {
+		t.Fatalf("waiting text is a card:\n%s", view)
+	}
+	if strings.ContainsAny(view, "╭╮╯╰┌┐└┘│") {
+		t.Fatalf("framed card:\n%s", view)
 	}
 	if strings.Contains(view, "\nnone\n") || strings.Contains(view, "  none") {
 		t.Fatalf("blank table:\n%s", view)
@@ -228,6 +242,64 @@ func TestIdleScreenWaitsForAClient(t *testing.T) {
 		t.Fatalf("idle footer lists keys that do nothing:\n%s", view)
 	}
 	assertFrame(t, raw, width, height)
+}
+
+func TestLiveMetersAndSolidBar(t *testing.T) {
+	ring := proxy.NewRing(8)
+	ring.Open(1, "websocket", "/feed")
+	ring.Add(proxy.Entry{
+		StreamID: 1, Protocol: "websocket", Dir: proxy.ClientToUpstream, Index: 1,
+		Route: "/feed", Bytes: 2, Preview: []byte("one"),
+	})
+	ring.Open(2, "websocket", "/echo")
+	ring.Add(proxy.Entry{
+		StreamID: 2, Protocol: "websocket", Dir: proxy.UpstreamToClient, Index: 1,
+		Route: "/echo", Bytes: 2, Rule: "ws-third-504", Action: "drop", Preview: []byte("two"),
+	})
+	m := New(ring, "websocket", "127.0.0.1:9", nil)
+	const width, height = 100, 28
+	m = step(m, tea.WindowSizeMsg{Width: width, Height: height})
+	raw := m.View()
+	view := plain(raw)
+	assertFrame(t, raw, width, height)
+	if !strings.Contains(view, "█") || !strings.Contains(view, "streams") || !strings.Contains(view, "hits") {
+		t.Fatalf("meters:\n%s", view)
+	}
+	if strings.ContainsAny(view, "╭╮╯╰┌┐└┘│") {
+		t.Fatalf("framed card:\n%s", view)
+	}
+	feed := rawLine(raw, "/feed")
+	echo := rawLine(raw, "/echo")
+	if feed == "" || echo == "" {
+		t.Fatalf("rows:\n%s", view)
+	}
+	if plain(feed) == plain(echo) {
+		t.Fatal("rows are identical")
+	}
+	if !colored(feed, "104m", "104;", "48;2;0;95;135") {
+		t.Fatalf("first row is not the solid bar:\n%s", feed)
+	}
+	if colored(echo, "104m", "104;", "48;2;0;95;135") {
+		t.Fatalf("second row is also selected:\n%s", echo)
+	}
+	if strings.HasPrefix(strings.TrimLeft(plain(feed), " "), ">") {
+		t.Fatalf("chevron selection:\n%s", plain(feed))
+	}
+	// The idle table and the live table share a header. The live tape stays
+	// closed until enter, and a drop is colored when it opens.
+	if strings.Contains(view, "two") {
+		t.Fatalf("tape opened early:\n%s", view)
+	}
+	m = step(m, key("j"))
+	m = step(m, tea.KeyMsg{Type: tea.KeyEnter})
+	tape := m.View()
+	drop := rawLine(tape, "drop")
+	if !colored(drop, "91m", "91;", "38;2;255;0;95") {
+		t.Fatalf("drop has no color:\n%s", drop)
+	}
+	if !strings.Contains(plain(tape), "id") || !strings.Contains(plain(tape), "proto") {
+		t.Fatalf("stream table left the screen:\n%s", plain(tape))
+	}
 }
 
 func TestFooterFollowsTheScreen(t *testing.T) {
@@ -284,25 +356,34 @@ func TestSemanticColors(t *testing.T) {
 	m = step(m, tea.WindowSizeMsg{Width: 100, Height: 28})
 	list := m.View()
 	row := rawLine(list, "ws-third-504")
-	if !colored(row, "46m", "46;", "48;2;47;85;92") {
+	if !colored(row, "104m", "104;", "48;2;0;95;135") {
 		t.Fatalf("selected row has no background:\n%s", row)
 	}
-	if !colored(row, "33m", "33;", "38;2;224;176;96") {
+	if strings.Contains(plain(row), "> ") {
+		t.Fatalf("selection is a mark, not a bar:\n%s", plain(row))
+	}
+	if runeLen(plain(row)) != 100 {
+		t.Fatalf("selection bar width %d", runeLen(plain(row)))
+	}
+	if !colored(row, "93m", "93;", "38;2;255;215;0") {
 		t.Fatalf("rule hit has no color:\n%s", row)
 	}
-	if !colored(row, "92m", "92;", "38;2;157;204;176") || !colored(row, "94m", "94;", "38;2;142;180;212") {
+	if !colored(row, "96m", "96;", "38;2;0;215;255") || !colored(row, "92m", "92;", "38;2;0;255;95") {
 		t.Fatalf("direction counts have no color:\n%s", row)
 	}
 	m = step(m, tea.KeyMsg{Type: tea.KeyEnter})
 	tape := m.View()
 	msg := rawLine(tape, "unmarshal")
-	if !colored(msg, "94m", "94;", "38;2;142;180;212") {
+	if !colored(msg, "92m", "92;", "38;2;0;255;95") {
 		t.Fatalf("direction has no color:\n%s", msg)
 	}
-	if !colored(msg, "91m", "91;", "38;2;224;144;144") {
+	if !colored(msg, "91m", "91;", "38;2;255;95;0") {
 		t.Fatalf("error has no color:\n%s", msg)
 	}
-	if !colored(msg, "33m", "33;", "38;2;224;176;96") {
+	if !colored(msg, "95m", "95;", "38;2;255;0;255") {
+		t.Fatalf("close has no color:\n%s", msg)
+	}
+	if !colored(msg, "93m", "93;", "38;2;255;215;0") {
 		t.Fatalf("tape rule has no color:\n%s", msg)
 	}
 }
